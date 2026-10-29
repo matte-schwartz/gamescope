@@ -1,96 +1,120 @@
 #pragma once
 
+#include "Utils/NonCopyable.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <functional>
 
 namespace gamescope
 {
-    class RcObject
+
+    class IRcObject : public NonCopyable
     {
     public:
-        virtual ~RcObject()
+        virtual ~IRcObject() = default;
+
+        virtual uint32_t AddRef() = 0;
+        virtual uint32_t Release() = 0;
+    };
+
+    #define RC_FORWARD( type ) \
+        uint32_t AddRef() override { return type::AddRef(); } \
+        uint32_t Release() override { return type::Release(); }
+
+    class RcObjectOverridable : public IRcObject
+    {
+    public:
+        uint32_t AddRef() override
         {
+            uint32_t refCount = m_refCountPublic++;
+            if ( !refCount )
+                AddRefPrivate();
+            return refCount;
         }
 
-        uint32_t IncRef()
+        uint32_t Release() override
         {
-            uint32_t uRefCount = m_uRefCount++;
-            if ( !uRefCount )
-                IncRefPrivate();
-            return uRefCount;
+            uint32_t refCount = --m_refCountPublic;
+            if ( !refCount )
+                ReleasePrivate();
+            return refCount;
         }
 
-        uint32_t DecRef()
+        uint32_t AddRefPrivate()
         {
-            uint32_t uRefCount = --m_uRefCount;
-            if ( !uRefCount )
-                DecRefPrivate();
-            return uRefCount;
+            return m_refCountPrivate++;
         }
 
-        uint32_t IncRefPrivate()
+        uint32_t ReleasePrivate()
         {
-            return m_uRefPrivate++;
-        }
-
-        uint32_t DecRefPrivate()
-        {
-            uint32_t uRefPrivate = --m_uRefPrivate;
-            if ( !uRefPrivate )
+            uint32_t refCountPrivate = --m_refCountPrivate;
+            if ( !refCountPrivate )
             {
-                m_uRefPrivate += 0x80000000;
+                m_refCountPrivate += 0x80000000;
                 delete this;
             }
-            
-            return uRefPrivate;
+
+            return refCountPrivate;
         }
 
         uint32_t GetRefCount() const
         {
-            return m_uRefCount;
+            return m_refCountPublic;
         }
 
         uint32_t GetRefCountPrivate() const
         {
-            return m_uRefPrivate;
+            return m_refCountPrivate;
+        }
+
+        bool HasLivePublicReferences() const
+        {
+            return bool( m_refCountPublic.load() );
+        }
+
+        bool HasLivePrivateReferences() const
+        {
+            return bool( m_refCountPrivate.load() & 0x7FFFFFFF );
         }
 
         bool HasLiveReferences() const
         {
-            return bool( m_uRefCount.load() | ( m_uRefPrivate.load() & 0x7FFFFFFF ) );
+            return HasLivePublicReferences() || HasLivePrivateReferences();
         }
 
-    protected:
-        std::atomic<uint32_t> m_uRefCount{ 0u };
-        std::atomic<uint32_t> m_uRefPrivate{ 0u };
+    private:
+        std::atomic<uint32_t> m_refCountPublic{ 0u };
+        std::atomic<uint32_t> m_refCountPrivate{ 0u };
     };
 
-    class IRcObject : public RcObject
+    class RcObject : public RcObjectOverridable
     {
     public:
-        virtual uint32_t IncRef()
+        uint32_t AddRef() final
         {
-            return RcObject::IncRef();
+            return RcObjectOverridable::AddRef();
         }
 
-        virtual uint32_t DecRef()
+        uint32_t Release() override
         {
-            return RcObject::DecRef();
+            return RcObjectOverridable::Release();
         }
     };
 
     template <typename T, bool Public>
     struct RcRef_
     {
-        static void IncRef( T* pObject ) { pObject->IncRef(); }
-        static void DecRef( T* pObject ) { pObject->DecRef(); }
+        static void AddRef( T *object ) { object->AddRef(); }
+        static void Release( T *object ) { object->Release(); }
     };
 
     template <typename T>
     struct RcRef_<T, false>
     {
-        static void IncRef( T* pObject ) { pObject->IncRefPrivate(); }
-        static void DecRef( T* pObject ) { pObject->DecRefPrivate(); }
+        static void AddRef( T *object ) { object->AddRefPrivate(); }
+        static void Release( T *object ) { object->ReleasePrivate(); }
     };
 
     template <typename T, bool Public = true>
@@ -101,118 +125,130 @@ namespace gamescope
 
         using RcRef = RcRef_<T, Public>;
     public:
+        using element_type = T;
+
         Rc() { }
         Rc( std::nullptr_t ) { }
 
-        Rc( T* pObject )
-            : m_pObject{ pObject }
+        Rc( T *object )
+            : m_object{ object }
         {
-            this->IncRef();
+            this->AddRef();
         }
 
-        Rc( const Rc& other )
-            : m_pObject{ other.m_pObject }
+        Rc( const Rc &other )
+            : m_object{ other.m_object }
         {
-            this->IncRef();
+            this->AddRef();
         }
 
         template <typename Tx, bool Publicx>
-        Rc( const Rc<Tx, Publicx>& other )
-            : m_pObject{ other.m_pObject }
+        Rc( const Rc<Tx, Publicx> &other )
+            : m_object{ other.m_object }
         {
-            this->IncRef();
+            this->AddRef();
         }
 
-        Rc( Rc&& other )
-            : m_pObject{ other.m_pObject }
+        Rc( Rc &&other )
+            : m_object{ other.m_object }
         {
-            other.m_pObject = nullptr;
-        }
-
-        template <typename Tx>
-        Rc( Rc<Tx, Public>&& other )
-            : m_pObject{ other.m_pObject }
-        {
-            other.m_pObject = nullptr;
-        }
-
-        Rc& operator = ( std::nullptr_t )
-        {
-            this->DecRef();
-            m_pObject = nullptr;
-            return *this;
-        }
-
-        Rc& operator = ( const Rc& other )
-        {
-            other.IncRef();
-            this->DecRef();
-            m_pObject = other.m_pObject;
-            return *this;
+            other.m_object = nullptr;
         }
 
         template <typename Tx>
-        Rc& operator = ( const Rc<Tx, Public>& other )
+        Rc( Rc<Tx, Public> &&other )
+            : m_object{ other.m_object }
         {
-            other.IncRef();
-            this->DecRef();
-            m_pObject = other.m_pObject;
+            other.m_object = nullptr;
+        }
+
+        Rc &operator = ( std::nullptr_t )
+        {
+            this->Release();
+            m_object = nullptr;
             return *this;
         }
 
-        Rc& operator = ( Rc&& other )
+        Rc &operator = ( const Rc &other )
         {
-            this->DecRef();
-            this->m_pObject = other.m_pObject;
-            other.m_pObject = nullptr;
+            other.AddRef();
+            this->Release();
+            m_object = other.m_object;
             return *this;
         }
 
         template <typename Tx>
-        Rc& operator = ( Rc<Tx, Public>&& other )
+        Rc &operator = ( const Rc<Tx, Public> &other )
         {
-            this->DecRef();
-            this->m_pObject = other.m_pObject;
-            other.m_pObject = nullptr;
+            other.AddRef();
+            this->Release();
+            m_object = other.m_object;
+            return *this;
+        }
+
+        Rc &operator = ( Rc &&other )
+        {
+            this->Release();
+            this->m_object = other.m_object;
+            other.m_object = nullptr;
+            return *this;
+        }
+
+        template <typename Tx>
+        Rc &operator = ( Rc<Tx, Public> &&other )
+        {
+            this->Release();
+            this->m_object = other.m_object;
+            other.m_object = nullptr;
             return *this;
         }
 
         ~Rc()
         {
-            this->DecRef();
+            this->Release();
         }
 
-        T& operator *  () const { return *m_pObject; }
-        T* operator -> () const { return  m_pObject; }
-        T* get() const { return m_pObject; }
+        T &operator *  () const { return *m_object; }
+        T *operator -> () const { return  m_object; }
+        T *get() const { return m_object; }
 
-        bool operator == ( const Rc& other ) const { return m_pObject == other.m_pObject; }
-        bool operator != ( const Rc& other ) const { return m_pObject != other.m_pObject; }
+        bool operator == ( const Rc &other ) const { return m_object == other.m_object; }
+        bool operator != ( const Rc &other ) const { return m_object != other.m_object; }
 
-        bool operator == ( T *pOther ) const { return m_pObject == pOther; }
-        bool operator != ( T *pOther ) const { return m_pObject == pOther; }
+        bool operator == ( T *pOther ) const { return m_object == pOther; }
+        bool operator != ( T *pOther ) const { return m_object != pOther; }
 
-        bool operator == ( std::nullptr_t ) const { return m_pObject == nullptr; }
-        bool operator != ( std::nullptr_t ) const { return m_pObject != nullptr; }
+        bool operator == ( std::nullptr_t ) const { return m_object == nullptr; }
+        bool operator != ( std::nullptr_t ) const { return m_object != nullptr; }
 
-        operator bool() const { return m_pObject != nullptr; }
+        operator bool() const { return m_object != nullptr; }
 
     private:
-        T* m_pObject = nullptr;
+        T *m_object = nullptr;
 
-        inline void IncRef() const
+        inline void AddRef() const
         {
-            if ( m_pObject != nullptr )
-                RcRef::IncRef( m_pObject );
+            if ( m_object != nullptr )
+                RcRef::AddRef( m_object );
         }
 
-        inline void DecRef() const
+        inline void Release() const
         {
-            if ( m_pObject != nullptr )
-                RcRef::DecRef( m_pObject );
+            if ( m_object != nullptr )
+                RcRef::Release( m_object );
         }
     };
 
     template <typename T>
-    using OwningRc = Rc<T, false>;
+    using PrivateRc = Rc<T, false>;
+
 }
+
+template <typename T>
+struct std::hash<gamescope::Rc<T>>
+{
+    std::size_t operator()( const gamescope::Rc<T> &x ) const noexcept
+    {
+        return std::hash<T *>{}( x.get() );
+    }
+};
