@@ -1,20 +1,33 @@
 #pragma once
 
+#include "../rc.h"
+
+#include <cassert>
 #include <cstdint>
+#include <utility>
 #include <wayland-server-core.h>
-#include "../Utils/NonCopyable.h"
 
 namespace gamescope::WaylandServer
 {
 
+	#define CONCAT1( x, y ) x ## y
+	#define CONCAT( x, y ) CONCAT1( x, y )
+
 	#define WL_PROTO_NULL() [] <typename... Args> ( Args... args ) { }
-	#define WL_PROTO_DESTROY() [] <typename... Args> ( wl_client *pClient, wl_resource *pResource, Args... args ) { wl_resource_destroy( pResource ); }
-	#define WL_PROTO( type, name ) \
-		[] <typename... Args> ( wl_client *pClient, wl_resource *pResource, Args... args ) \
+	#define WL_PROTO_DESTROY( wire_name ) . wire_name = [] <typename... Args> ( wl_client *client, wl_resource *resource, Args... args ) \
 		{ \
-			type *pThing = reinterpret_cast<type *>( wl_resource_get_user_data( pResource ) ); \
-			pThing->name( std::forward<Args>(args)... ); \
+			(void)client; \
+			wl_resource_destroy( resource ); \
 		}
+	#define WL_PROTO( type, wire_name, name ) \
+		. wire_name = [] <typename... Args> ( wl_client *client, wl_resource *resource, Args... args ) \
+		{ \
+			(void)client; \
+			type *object = reinterpret_cast<type *>( wl_resource_get_user_data( resource ) ); \
+			object->name( std::forward<Args>( args )... ); \
+		}
+	#define WL_PROTO_WIRE( type, wire_name ) \
+		WL_PROTO( type, wire_name, CONCAT( wire_, wire_name ) )
 
 	#define WL_PROTO_DEFINE( type, version ) \
 		static constexpr uint32_t Version = version; \
@@ -22,36 +35,34 @@ namespace gamescope::WaylandServer
 		static const struct type##_interface Implementation;
 
 	#define WL_PROTO_DEFAULT_CONSTRUCTOR() \
-		using CWaylandResource::CWaylandResource;
+		using WaylandResource::WaylandResource;
 
-	struct WaylandResourceDesc_t
+	struct WaylandResourceDesc
 	{
-		wl_client *pClient;
-		wl_resource *pResource;
-		uint32_t uVersion;
+		wl_resource *resource;
+		uint32_t version;
 	};
 
-	class CWaylandResource : public NonCopyable
+	class WaylandResource : public RcObjectOverridable
 	{
 	public:
 
-		CWaylandResource( WaylandResourceDesc_t desc )
-			: m_pClient{ desc.pClient }
-			, m_pResource{ desc.pResource }
-			, m_uVersion{ desc.uVersion }
+		WaylandResource( WaylandResourceDesc desc )
+			: m_resource{ desc.resource }
+			, m_version{ desc.version }
 		{
 		}
 
-		~CWaylandResource()
+		~WaylandResource()
 		{
 		}
 
 		template <typename T>
-		static bool CheckAllocation( const T &object, wl_client *pClient )
+		static bool CheckAllocation( const T &object, wl_client *client )
 		{
 			if ( !object )
 			{
-				wl_client_post_no_memory( pClient );
+				wl_client_post_no_memory( client );
 				return false;
 			}
 
@@ -61,55 +72,78 @@ namespace gamescope::WaylandServer
 		template <typename T>
 		bool CheckAllocation( const T &object )
 		{
-			return CheckAllocation( object, m_pClient );
+			return CheckAllocation( object, GetClient() );
 		}
 
 		template <typename T>
-		static T *FromWlResource( wl_resource *pResource )
+		static T *FromWlResource( wl_resource *resource )
 		{
-			T *pObject = reinterpret_cast<T*>( wl_resource_get_user_data( pResource ) );
-			return pObject;
+			if ( !resource )
+				return nullptr;
+
+			T *object = reinterpret_cast<T *>( wl_resource_get_user_data( resource ) );
+			return object;
 		}
 
 		template <typename T, typename... Args>
-		static T *Create( wl_client *pClient, uint32_t uVersion, uint32_t uId, Args... args )
+		static T *Create( wl_client *client, uint32_t version, uint32_t uId, Args... args )
 		{
-			wl_resource *pResource = wl_resource_create( pClient, T::Interface, uVersion, uId );
-			if ( !CheckAllocation( pResource, pClient ) )
+			wl_resource *resource = wl_resource_create( client, T::Interface, version, uId );
+			if ( !CheckAllocation( resource, client ) )
 				return nullptr;
 
-			WaylandResourceDesc_t desc =
+			WaylandResourceDesc desc =
 			{
-				.pClient = pClient,
-				.pResource = pResource,
-				.uVersion = uVersion,
+				.resource = resource,
+				.version = version,
 			};
-			T *pThing = new T{ desc, std::forward<Args>(args)... };
-			if ( !CheckAllocation( pThing, pClient ) )
+			T *object = new T{ desc, std::forward<Args>( args )... };
+			if ( !CheckAllocation( object, client ) )
 				return nullptr;
 
-			wl_resource_set_implementation( pResource, &T::Implementation, pThing,
-			[]( wl_resource *pResource )
+			wl_resource_set_implementation( resource, &T::Implementation, object,
+			[]( wl_resource *resource )
 			{
-				T *pObject = CWaylandResource::FromWlResource<T>( pResource );
-				delete pObject;
+				T *object = WaylandResource::FromWlResource<T>( resource );
+				object->OnResourceDestroyed();
+				assert( object->m_resource == resource );
+				object->m_resource = nullptr;
+				object->ReleasePrivate();
 			});
 
-			return pThing;
+			object->AddRefPrivate();
+			return object;
 		}
 
-		static uint64_t ToUint64( uint32_t uHi, uint32_t uLo )
+		static uint64_t ToUint64( uint32_t hi, uint32_t lo )
 		{
-			return (uint64_t(uHi) << 32) | uLo;
+			return ( uint64_t( hi ) << 32 ) | lo;
 		}
 
-		wl_client *GetClient() const { return m_pClient; }
-		wl_resource *GetResource() const { return m_pResource; }
-		uint32_t GetVersion() const { return m_uVersion; }
+		wl_client *GetClient() const
+		{
+			if ( !m_resource )
+				return nullptr;
+
+			return wl_resource_get_client( m_resource );
+		}
+		wl_resource *GetResource() const { return m_resource; }
+		uint32_t     GetVersion()  const { return m_version; }
+
+		bool IsAlive()
+		{
+			return m_resource != nullptr;
+		}
+
+		void DestroyResource()
+		{
+			wl_resource_destroy( m_resource );
+		}
+
+		virtual void OnResourceDestroyed() {}
 	protected:
-		wl_client *m_pClient = nullptr;
-		wl_resource *m_pResource = nullptr;
-		uint32_t m_uVersion = 0;
+		wl_resource *m_resource = nullptr;
+		uint32_t m_version = 0;
 	};
 
 }

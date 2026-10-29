@@ -61,7 +61,7 @@ struct wlserver_wl_surface_info
 	wlserver_x11_surface_info *x11_surface = nullptr;
 	wlserver_xdg_surface_info *xdg_surface = nullptr;
 
-	gamescope::WaylandServer::CLinuxDrmSyncobjSurface *pSyncobjSurface = nullptr;
+	gamescope::WaylandServer::LinuxDrmSyncobjSurface *pSyncobjSurface = nullptr;
 
 	std::shared_ptr<gamescope::CAcquireTimelinePoint> pLastAcquirePoint = {};
 

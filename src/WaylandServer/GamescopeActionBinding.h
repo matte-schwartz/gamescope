@@ -89,22 +89,22 @@ namespace gamescope::WaylandServer
     };
 
     ///////////////////////////
-    // CGamescopeActionBinding
+    // GamescopeActionBinding
     ///////////////////////////
-    class CGamescopeActionBinding : public CWaylandResource
+    class GamescopeActionBinding : public WaylandResource
     {
     public:
 		WL_PROTO_DEFINE( gamescope_action_binding, 1 );
 
-		CGamescopeActionBinding( WaylandResourceDesc_t desc )
-            : CWaylandResource( desc )
+		GamescopeActionBinding( WaylandResourceDesc desc )
+            : WaylandResource( desc )
         {
             s_Bindings.push_back( this );
         }
 
-        ~CGamescopeActionBinding()
+        void OnResourceDestroyed() override
         {
-            std::erase_if( s_Bindings, [this]( CGamescopeActionBinding *pBinding ){ return pBinding == this; } );
+            std::erase_if( s_Bindings, [this]( GamescopeActionBinding *pBinding ){ return pBinding == this; } );
         }
 
         // gamescope_action_binding
@@ -184,7 +184,7 @@ namespace gamescope::WaylandServer
             return bBlockInput;
         }
 
-        static std::span<CGamescopeActionBinding *> GetBindings()
+        static std::span<GamescopeActionBinding *> GetBindings()
         {
             return s_Bindings;
         }
@@ -194,25 +194,25 @@ namespace gamescope::WaylandServer
 
         std::optional<uint32_t> m_ouArmFlags;
 
-        static std::vector<CGamescopeActionBinding *> s_Bindings;
+        static std::vector<GamescopeActionBinding *> s_Bindings;
     };
 
-	const struct gamescope_action_binding_interface CGamescopeActionBinding::Implementation =
+	const struct gamescope_action_binding_interface GamescopeActionBinding::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
-        .set_description = WL_PROTO( CGamescopeActionBinding, SetDescription ),
-        .add_keyboard_trigger = WL_PROTO( CGamescopeActionBinding, AddKeyboardTrigger ),
-        .clear_triggers = WL_PROTO( CGamescopeActionBinding, ClearTriggers ),
-        .arm = WL_PROTO( CGamescopeActionBinding, Arm ),
-        .disarm = WL_PROTO( CGamescopeActionBinding, Disarm ),
+		WL_PROTO_DESTROY( destroy ),
+        WL_PROTO( GamescopeActionBinding, set_description, SetDescription ),
+        WL_PROTO( GamescopeActionBinding, add_keyboard_trigger, AddKeyboardTrigger ),
+        WL_PROTO( GamescopeActionBinding, clear_triggers, ClearTriggers ),
+        WL_PROTO( GamescopeActionBinding, arm, Arm ),
+        WL_PROTO( GamescopeActionBinding, disarm, Disarm ),
 	};
 
-    std::vector<CGamescopeActionBinding *> CGamescopeActionBinding::s_Bindings;
+    std::vector<GamescopeActionBinding *> GamescopeActionBinding::s_Bindings;
 
     //////////////////////////////////
-    // CGamescopeActionBindingManager
+    // GamescopeActionBindingManager
     //////////////////////////////////
-	class CGamescopeActionBindingManager : public CWaylandResource
+	class GamescopeActionBindingManager : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( gamescope_action_binding_manager, 1 );
@@ -220,14 +220,14 @@ namespace gamescope::WaylandServer
 
 		void CreateActionBinding( uint32_t uId )
 		{
-			CWaylandResource::Create<CGamescopeActionBinding>( m_pClient, m_uVersion, uId );
+			WaylandResource::Create<GamescopeActionBinding>( GetClient(), m_version, uId );
 		}
 	};
 
-	const struct gamescope_action_binding_manager_interface CGamescopeActionBindingManager::Implementation =
+	const struct gamescope_action_binding_manager_interface GamescopeActionBindingManager::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
-		.create_action_binding = WL_PROTO( CGamescopeActionBindingManager, CreateActionBinding ),
+		WL_PROTO_DESTROY( destroy ),
+		WL_PROTO( GamescopeActionBindingManager, create_action_binding, CreateActionBinding ),
 	};
 
 }

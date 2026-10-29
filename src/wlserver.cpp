@@ -1367,14 +1367,14 @@ uint32_t wlserver_get_frame_limiter_state( void )
 
 void wlserver_flush_frame_limiter_state( void )
 {
-	using gamescope::WaylandServer::CGamescopeLimiter;
+	using gamescope::WaylandServer::GamescopeLimiter;
 
 	if ( !s_bFrameLimiterStateDirty.exchange( false ) )
 		return;
 
 	wlserver_lock();
 	uint32_t uState = s_uFrameLimiterState;
-	for ( CGamescopeLimiter *pLimiter : CGamescopeLimiter::GetLimiters() )
+	for ( GamescopeLimiter *pLimiter : GamescopeLimiter::GetLimiters() )
 	{
 		pLimiter->SendState( uState );
 	}
@@ -1750,12 +1750,12 @@ static void create_gamescope_private( void )
 
 static void create_explicit_sync()
 {
-	new gamescope::WaylandServer::CLinuxDrmSyncobj( wlserver.display );
+	new gamescope::WaylandServer::LinuxDrmSyncobj( wlserver.display );
 }
 
 static void create_reshade()
 {
-	new gamescope::WaylandServer::CReshade( wlserver.display );
+	new gamescope::WaylandServer::Reshade( wlserver.display );
 }
 
 
@@ -2921,13 +2921,13 @@ bool wlserver_init( void ) {
 
 	create_reshade();
 
-	new gamescope::WaylandServer::CGamescopeActionBindingProtocol( wlserver.display );
+	new gamescope::WaylandServer::GamescopeActionBindingProtocol( wlserver.display );
 
 	create_gamescope_xwayland();
 
 	create_gamescope_swapchain_factory_v2();
 
-	new gamescope::WaylandServer::CGamescopeLimiterProtocol( wlserver.display );
+	new gamescope::WaylandServer::GamescopeLimiterProtocol( wlserver.display );
 
 #if HAVE_PIPEWIRE
 	create_gamescope_pipewire();
@@ -3341,9 +3341,9 @@ bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press 
 	{
 		using namespace gamescope::WaylandServer;
 
-		std::span<CGamescopeActionBinding *> ppBindings = CGamescopeActionBinding::GetBindings();
+		std::span<GamescopeActionBinding *> ppBindings = GamescopeActionBinding::GetBindings();
 
-		for ( CGamescopeActionBinding *pBinding : ppBindings )
+		for ( GamescopeActionBinding *pBinding : ppBindings )
 		{
 			if ( !pBinding->IsArmed() )
 				continue;

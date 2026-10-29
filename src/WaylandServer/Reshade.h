@@ -9,7 +9,7 @@
 
 namespace gamescope::WaylandServer
 {
-	class CReshadeManager : public CWaylandResource
+	class ReshadeManager : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( gamescope_reshade, 1 );
@@ -46,13 +46,13 @@ namespace gamescope::WaylandServer
 
 	};
 
-	const struct gamescope_reshade_interface CReshadeManager::Implementation =
+	const struct gamescope_reshade_interface ReshadeManager::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
-		.set_effect = WL_PROTO( CReshadeManager, SetEffect ),
-		.enable_effect = WL_PROTO( CReshadeManager, EnableEffect ),
-		.set_uniform_variable = WL_PROTO( CReshadeManager, SetUniformVariable ),
-		.disable_effect = WL_PROTO( CReshadeManager, DisableEffect )
+		WL_PROTO_DESTROY( destroy ),
+		WL_PROTO( ReshadeManager, set_effect, SetEffect ),
+		WL_PROTO( ReshadeManager, enable_effect, EnableEffect ),
+		WL_PROTO( ReshadeManager, set_uniform_variable, SetUniformVariable ),
+		WL_PROTO( ReshadeManager, disable_effect, DisableEffect )
 	};
 
 }

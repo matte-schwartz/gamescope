@@ -2,23 +2,23 @@
 
 namespace gamescope::WaylandServer
 {
-    class CWaylandResource;
+    class WaylandResource;
 
     template <typename... Types>
-	class CWaylandProtocol;
+	class WaylandProtocol;
 
-    class CLinuxDrmSyncobjManager;
-    class CLinuxDrmSyncobjSurface;
-    class CLinuxDrmSyncobjTimeline;
-    using CLinuxDrmSyncobj = CWaylandProtocol<CLinuxDrmSyncobjManager>;
+    class LinuxDrmSyncobjManager;
+    class LinuxDrmSyncobjSurface;
+    class LinuxDrmSyncobjTimeline;
+    using LinuxDrmSyncobj = WaylandProtocol<LinuxDrmSyncobjManager>;
 
-    class CReshadeManager;
-    using CReshade = CWaylandProtocol<CReshadeManager>;
+    class ReshadeManager;
+    using Reshade = WaylandProtocol<ReshadeManager>;
 
-    class CGamescopeActionBindingManager;
-    using CGamescopeActionBindingProtocol = CWaylandProtocol<CGamescopeActionBindingManager>;
+    class GamescopeActionBindingManager;
+    using GamescopeActionBindingProtocol = WaylandProtocol<GamescopeActionBindingManager>;
 
-    class CGamescopeLimiter;
-    using CGamescopeLimiterProtocol = CWaylandProtocol<CGamescopeLimiter>;
+    class GamescopeLimiter;
+    using GamescopeLimiterProtocol = WaylandProtocol<GamescopeLimiter>;
 
 }

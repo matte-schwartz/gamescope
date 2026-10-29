@@ -1,43 +1,79 @@
 #pragma once
 
 #include "WaylandResource.h"
+#include "../Utils/NonCopyable.h"
+
 #include <vector>
 
 namespace gamescope::WaylandServer
 {
 
-	template <typename... Types>
-	class CWaylandProtocol : public NonCopyable
+	class IWaylandProtocol : public NonCopyable
 	{
 	public:
-		CWaylandProtocol( wl_display *pDisplay )
-            : m_pDisplay{ pDisplay }
+		virtual ~IWaylandProtocol()
 		{
-            ( CreateGlobal<Types>(), ... );
 		}
-	private:
+	};
 
-        template <typename T>
-        void CreateGlobal()
-        {
-			wl_global *pGlobal = wl_global_create( m_pDisplay, T::Interface, T::Version, this,
-			[]( struct wl_client *pClient, void *pData, uint32_t uVersion, uint32_t uId )
+	class WaylandGlobal : public RcObject
+	{
+	public:
+		WaylandGlobal( wl_global *global )
+			: m_global{ global }
+		{
+		}
+
+		~WaylandGlobal()
+		{
+			if ( m_global )
+				wl_global_destroy( m_global );
+		}
+
+		template <typename T>
+		static WaylandGlobal *Create( wl_display *display )
+		{
+			wl_global *global = wl_global_create( display, T::Interface, T::Version, nullptr,
+			[]( struct wl_client *client, void *data, uint32_t version, uint32_t id )
 			{
-				CWaylandProtocol *pProtocol = reinterpret_cast<CWaylandProtocol *>( pData );
-				pProtocol->Bind<T>( pClient, uVersion, uId );
+				WaylandGlobal *object = reinterpret_cast<WaylandGlobal *>( data );
+				object->Bind<T>( client, version, id );
 			} );
+			assert( global );
+			WaylandGlobal *object = new WaylandGlobal{ global };
+			wl_global_set_user_data( global, object );
 
-            m_pGlobals.emplace_back( pGlobal );
-        }
-
-        template <typename T>
-		void Bind( struct wl_client *pClient, uint32_t uVersion, uint32_t uId )
-		{
-			CWaylandResource::Create<T>( pClient, uVersion, uId );
+			return object;
 		}
 
-        wl_display *m_pDisplay = nullptr;
-        std::vector<wl_global *> m_pGlobals;
+		template <typename T>
+		void Bind( struct wl_client *client, uint32_t version, uint32_t id )
+		{
+			WaylandResource::Create<T>( client, version, id );
+		}
+
+	private:
+		wl_global *m_global = nullptr;
+	};
+
+	template <typename... Types>
+	class WaylandProtocol : public IWaylandProtocol
+	{
+	public:
+		WaylandProtocol( wl_display *display )
+		{
+			( CreateGlobal<Types>( display ), ... );
+		}
+
+	private:
+		template <typename T>
+		void CreateGlobal( wl_display *display )
+		{
+			Rc<WaylandGlobal> global = WaylandGlobal::Create<T>( display );
+			m_globals.emplace_back( global );
+		}
+
+		std::vector<Rc<WaylandGlobal>> m_globals;
 	};
 
 }

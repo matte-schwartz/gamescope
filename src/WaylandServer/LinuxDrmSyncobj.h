@@ -7,13 +7,13 @@
 namespace gamescope::WaylandServer
 {
 
-	class CLinuxDrmSyncobjTimeline : public CWaylandResource
+	class LinuxDrmSyncobjTimeline : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( wp_linux_drm_syncobj_timeline_v1, 1 );
 
-		CLinuxDrmSyncobjTimeline( WaylandResourceDesc_t desc, std::shared_ptr<CTimeline> pTimeline )
-			: CWaylandResource( desc )
+		LinuxDrmSyncobjTimeline( WaylandResourceDesc desc, std::shared_ptr<CTimeline> pTimeline )
+			: WaylandResource( desc )
 			, m_pTimeline{ std::move( pTimeline ) }
 		{
 		}
@@ -27,23 +27,23 @@ namespace gamescope::WaylandServer
 		std::shared_ptr<CTimeline> m_pTimeline;
 	};
 
-	const struct wp_linux_drm_syncobj_timeline_v1_interface CLinuxDrmSyncobjTimeline::Implementation = 
+	const struct wp_linux_drm_syncobj_timeline_v1_interface LinuxDrmSyncobjTimeline::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
+		WL_PROTO_DESTROY( destroy ),
 	};
 
-	class CLinuxDrmSyncobjSurface : public CWaylandResource
+	class LinuxDrmSyncobjSurface : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( wp_linux_drm_syncobj_surface_v1, 1 );
 
-		CLinuxDrmSyncobjSurface( WaylandResourceDesc_t desc, wlserver_wl_surface_info *pWlSurfaceInfo )
-			: CWaylandResource( desc )
+		LinuxDrmSyncobjSurface( WaylandResourceDesc desc, wlserver_wl_surface_info *pWlSurfaceInfo )
+			: WaylandResource( desc )
 			, m_pWlSurfaceInfo{ pWlSurfaceInfo }
 		{
 		}
 
-		~CLinuxDrmSyncobjSurface()
+		void OnResourceDestroyed() override
 		{
 			Detach();
 		}
@@ -93,7 +93,7 @@ namespace gamescope::WaylandServer
 				return;
 			}
 
-			CLinuxDrmSyncobjTimeline *pTimeline = CWaylandResource::FromWlResource<CLinuxDrmSyncobjTimeline>( pWlTimeline );
+			LinuxDrmSyncobjTimeline *pTimeline = WaylandResource::FromWlResource<LinuxDrmSyncobjTimeline>( pWlTimeline );
 			m_pAcquireTimeline = pTimeline->GetTimeline();
 			m_ulAcquirePoint = ToUint64( uPointHi, uPointLo );
 		}
@@ -106,7 +106,7 @@ namespace gamescope::WaylandServer
 				return;
 			}
 
-			CLinuxDrmSyncobjTimeline *pTimeline = CWaylandResource::FromWlResource<CLinuxDrmSyncobjTimeline>( pWlTimeline );
+			LinuxDrmSyncobjTimeline *pTimeline = WaylandResource::FromWlResource<LinuxDrmSyncobjTimeline>( pWlTimeline );
 			m_pReleaseTimeline = pTimeline->GetTimeline();
 			m_ulReleasePoint = ToUint64( uPointHi, uPointLo );
 		}
@@ -122,14 +122,14 @@ namespace gamescope::WaylandServer
 		std::weak_ptr<CReleaseTimelinePoint> m_pLastReleasePoint;
 	};
 
-	const struct wp_linux_drm_syncobj_surface_v1_interface CLinuxDrmSyncobjSurface::Implementation = 
+	const struct wp_linux_drm_syncobj_surface_v1_interface LinuxDrmSyncobjSurface::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
-		.set_acquire_point = WL_PROTO( CLinuxDrmSyncobjSurface, SetAcquirePoint ),
-		.set_release_point = WL_PROTO( CLinuxDrmSyncobjSurface, SetReleasePoint ),
+		WL_PROTO_DESTROY( destroy ),
+		WL_PROTO( LinuxDrmSyncobjSurface, set_acquire_point, SetAcquirePoint ),
+		WL_PROTO( LinuxDrmSyncobjSurface, set_release_point, SetReleasePoint ),
 	};
 
-	class CLinuxDrmSyncobjManager : public CWaylandResource
+	class LinuxDrmSyncobjManager : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( wp_linux_drm_syncobj_manager_v1, 1 );
@@ -141,19 +141,19 @@ namespace gamescope::WaylandServer
 			struct wlserver_wl_surface_info *pWlSurfaceInfo = get_wl_surface_info( pWlrSurface );
 			if ( !pWlSurfaceInfo )
 			{
-				wl_client_post_implementation_error( m_pClient, "No wl_surface" );
+				wl_client_post_implementation_error( GetClient(), "No wl_surface" );
 				return;
 			}
 
 			if ( pWlSurfaceInfo->pSyncobjSurface )
 			{
-				wl_resource_post_error( m_pResource,
+				wl_resource_post_error( m_resource,
 					WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_SURFACE_EXISTS,
 					"wp_linux_drm_syncobj_surface_v1 already created for this surface" );
 				return;
 			}
 
-			pWlSurfaceInfo->pSyncobjSurface = CWaylandResource::Create<CLinuxDrmSyncobjSurface>( m_pClient, m_uVersion, uId, pWlSurfaceInfo );
+			pWlSurfaceInfo->pSyncobjSurface = WaylandResource::Create<LinuxDrmSyncobjSurface>( GetClient(), m_version, uId, pWlSurfaceInfo );
 		}
 
 		void ImportTimeline( uint32_t uId, int32_t nFd )
@@ -165,22 +165,22 @@ namespace gamescope::WaylandServer
 
             if ( !pTimeline->IsValid() )
             {
-                wl_resource_post_error( m_pResource,
+                wl_resource_post_error( m_resource,
                     WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE,
                     "Failed to import syncobj timeline" );
                 return;
             }
 
-			CWaylandResource::Create<CLinuxDrmSyncobjTimeline>( m_pClient, m_uVersion, uId, std::move( pTimeline ) );
+			WaylandResource::Create<LinuxDrmSyncobjTimeline>( GetClient(), m_version, uId, std::move( pTimeline ) );
 		}
 
 	};
 
-	const struct wp_linux_drm_syncobj_manager_v1_interface CLinuxDrmSyncobjManager::Implementation =
+	const struct wp_linux_drm_syncobj_manager_v1_interface LinuxDrmSyncobjManager::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
-		.get_surface = WL_PROTO( CLinuxDrmSyncobjManager, GetSurface ),
-		.import_timeline = WL_PROTO( CLinuxDrmSyncobjManager, ImportTimeline ),
+		WL_PROTO_DESTROY( destroy ),
+		WL_PROTO( LinuxDrmSyncobjManager, get_surface, GetSurface ),
+		WL_PROTO( LinuxDrmSyncobjManager, import_timeline, ImportTimeline ),
 	};
 
 }

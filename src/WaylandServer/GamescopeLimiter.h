@@ -12,21 +12,21 @@ uint32_t wlserver_get_frame_limiter_state( void );
 namespace gamescope::WaylandServer
 {
 
-	class CGamescopeLimiter : public CWaylandResource
+	class GamescopeLimiter : public WaylandResource
 	{
 	public:
 		WL_PROTO_DEFINE( gamescope_limiter, 1 );
 
-		CGamescopeLimiter( WaylandResourceDesc_t desc )
-			: CWaylandResource( desc )
+		GamescopeLimiter( WaylandResourceDesc desc )
+			: WaylandResource( desc )
 		{
 			s_Limiters.push_back( this );
 			SendState( wlserver_get_frame_limiter_state() );
 		}
 
-		~CGamescopeLimiter()
+		void OnResourceDestroyed() override
 		{
-			std::erase_if( s_Limiters, [this]( CGamescopeLimiter *pLimiter ){ return pLimiter == this; } );
+			std::erase_if( s_Limiters, [this]( GamescopeLimiter *pLimiter ){ return pLimiter == this; } );
 		}
 
 		void SendState( uint32_t uState )
@@ -34,20 +34,20 @@ namespace gamescope::WaylandServer
 			gamescope_limiter_send_state( GetResource(), uState );
 		}
 
-		static std::span<CGamescopeLimiter *> GetLimiters()
+		static std::span<GamescopeLimiter *> GetLimiters()
 		{
 			return s_Limiters;
 		}
 
 	private:
-		static std::vector<CGamescopeLimiter *> s_Limiters;
+		static std::vector<GamescopeLimiter *> s_Limiters;
 	};
 
-	const struct gamescope_limiter_interface CGamescopeLimiter::Implementation =
+	const struct gamescope_limiter_interface GamescopeLimiter::Implementation =
 	{
-		.destroy = WL_PROTO_DESTROY(),
+		WL_PROTO_DESTROY( destroy ),
 	};
 
-	std::vector<CGamescopeLimiter *> CGamescopeLimiter::s_Limiters;
+	std::vector<GamescopeLimiter *> GamescopeLimiter::s_Limiters;
 
 }
