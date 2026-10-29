@@ -3,6 +3,7 @@
 #include "WaylandResource.h"
 #include "../Utils/NonCopyable.h"
 
+#include <functional>
 #include <vector>
 
 namespace gamescope::WaylandServer
@@ -19,8 +20,10 @@ namespace gamescope::WaylandServer
 	class WaylandGlobal : public RcObject
 	{
 	public:
-		WaylandGlobal( wl_global *global )
-			: m_global{ global }
+		using BindFunc = std::function<void( wl_client *, uint32_t, uint32_t )>;
+
+		WaylandGlobal( BindFunc bind )
+			: m_bind{ std::move( bind ) }
 		{
 		}
 
@@ -30,30 +33,29 @@ namespace gamescope::WaylandServer
 				wl_global_destroy( m_global );
 		}
 
-		template <typename T>
-		static WaylandGlobal *Create( wl_display *display )
+		template <typename T, typename... Args>
+		static WaylandGlobal *Create( wl_display *display, Args... args )
 		{
-			wl_global *global = wl_global_create( display, T::Interface, T::Version, nullptr,
+			WaylandGlobal *object = new WaylandGlobal{ [=]( wl_client *client, uint32_t version, uint32_t id )
+			{
+				WaylandResource::Create<T>( client, version, id, args... );
+			} };
+			object->m_global = wl_global_create( display, T::Interface, T::Version, object,
 			[]( struct wl_client *client, void *data, uint32_t version, uint32_t id )
 			{
 				WaylandGlobal *object = reinterpret_cast<WaylandGlobal *>( data );
-				object->Bind<T>( client, version, id );
+				object->m_bind( client, version, id );
 			} );
-			assert( global );
-			WaylandGlobal *object = new WaylandGlobal{ global };
-			wl_global_set_user_data( global, object );
+			assert( object->m_global );
 
 			return object;
 		}
 
-		template <typename T>
-		void Bind( struct wl_client *client, uint32_t version, uint32_t id )
-		{
-			WaylandResource::Create<T>( client, version, id );
-		}
+		wl_global *GetWlGlobal() const { return m_global; }
 
 	private:
 		wl_global *m_global = nullptr;
+		BindFunc m_bind;
 	};
 
 	template <typename... Types>
