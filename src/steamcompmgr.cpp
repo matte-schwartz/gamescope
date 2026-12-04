@@ -5476,6 +5476,16 @@ determine_and_apply_focus( global_focus_t *pFocus )
 
 	for ( steamcompmgr_win_t *focusable_window : vecPossibleFocusWindows )
 	{
+		// Steam only knows X11 windows, so a native Wayland one only reports its app.
+		if ( focusable_window->type == steamcompmgr_win_type_t::XDG )
+		{
+			unsigned long ulAppID = focusable_window->appID;
+			if ( focusable_window->xdg().surface.mapped && ulAppID != 0 &&
+				 std::find( focusable_appids.begin(), focusable_appids.end(), ulAppID ) == focusable_appids.end() )
+				focusable_appids.push_back( ulAppID );
+			continue;
+		}
+
 		if ( focusable_window->type != steamcompmgr_win_type_t::XWAYLAND )
 			continue;
 
@@ -5859,7 +5869,8 @@ determine_and_apply_focus( global_focus_t *pFocus )
 
 	if ( pFocus->focusWindow )
 	{
-		focusedWindow = (unsigned long)pFocus->focusWindow->id();
+		if ( pFocus->focusWindow->type == steamcompmgr_win_type_t::XWAYLAND )
+			focusedWindow = (unsigned long)pFocus->focusWindow->id();
 		focusedBaseAppId = pFocus->focusWindow->appID;
 		// A focus window does not guarantee an input focus window.
 		if ( pInputWindowForSteam )
