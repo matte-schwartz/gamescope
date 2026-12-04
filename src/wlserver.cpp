@@ -115,7 +115,7 @@ wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);
 
 static void wlserver_update_cursor_constraint();
 static void handle_pointer_constraint(struct wl_listener *listener, void *data);
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint );
+static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, bool bWarpToHint = true );
 static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint();
 static void wlserver_refresh_pointer_target();
 static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface );
@@ -3412,9 +3412,7 @@ static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface )
 
 static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, double *sx, double *sy )
 {
-	// A constrained pointer stays with the client that constrained it.
-	if ( wlserver.pointer_overlays.empty() || wlserver.GetCursorConstraint() ||
-		 focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+	if ( wlserver.pointer_overlays.empty() || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
 		return nullptr;
 
 	double flOverlayX = ( x / focusedWindowScaleX - focusedWindowOffsetX + layerOverlayOffsetX ) * layerOverlayScaleX;
@@ -3491,13 +3489,15 @@ static void wlserver_update_pointer_focus( struct wlr_surface *surface, double s
 		return;
 
 	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
+
+	// The old constraint's hint is in its surface's coordinates, not the new one's.
+	wlserver_constrain_cursor( wlserver_kb_focus_constraint(), false );
 }
 
 void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y /* = 0 */ )
 {
 	assert( wlserver_is_lock_held() );
 
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
 	if ( wlserver.mouse_focus_surface == wlrsurface )
 	{
 		wlserver_clampcursor();
@@ -3528,11 +3528,6 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 		wlserver.mouse_focus_surface = wlrsurface;
 		wlserver.bMouseFocusIsOverlay = bIsOverlay;
 
-		// Release while the old surface has the pointer, activate once the cursor is in the new one's space.
-		pConstraint = wlserver_kb_focus_constraint();
-		if ( pConstraint != wlserver.GetCursorConstraint() )
-			wlserver_constrain_cursor( nullptr );
-
 		auto [nWidth, nHeight] = wlserver_get_surface_extent( wlrsurface );
 
 		if ( x < nWidth && y < nHeight )
@@ -3553,7 +3548,6 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 
 	wlserver_oncursorevent();
 	wlserver_update_pointer_focus( focus, sx, sy );
-	wlserver_constrain_cursor( pConstraint );
 }
 
 void wlserver_clear_dropdowns()
@@ -3675,7 +3669,9 @@ static void wlserver_update_cursor_constraint()
 static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint()
 {
 	struct wlr_surface *pKbSurface = wlserver.kb_focus_surface;
-	struct wlr_surface *pMouseSurface = wlserver.mouse_focus_surface;
+	struct wlr_surface *pMouseSurface = wlserver.wlr.seat->pointer_state.focused_surface;
+	if ( !pMouseSurface )
+		pMouseSurface = wlserver.mouse_focus_surface;
 	if ( !pKbSurface )
 		return nullptr;
 	if ( pMouseSurface && wl_resource_get_client( pMouseSurface->resource ) != wl_resource_get_client( pKbSurface->resource ) )
@@ -3683,7 +3679,7 @@ static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint()
 	return wlr_pointer_constraints_v1_constraint_for_surface( wlserver.constraints, pKbSurface, wlserver.wlr.seat );
 }
 
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint )
+static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, bool bWarpToHint )
 {
 	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
 
@@ -3692,7 +3688,7 @@ static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewCon
 
 	if ( pOldConstraint )
 	{
-		if ( !pNewConstraint )
+		if ( !pNewConstraint && bWarpToHint )
 			wlserver_warp_to_constraint_hint();
 
 		wlr_pointer_constraint_v1_send_deactivated( pOldConstraint );
@@ -3820,7 +3816,10 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
 
-	wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
+	// Entering a surface can activate its lock, which sends no motion.
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED )
+		wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 }
 
@@ -3846,7 +3845,10 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
 	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
 
-	wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
+	// Entering a surface can activate its lock, which sends no motion.
+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED )
+		wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 }
 
