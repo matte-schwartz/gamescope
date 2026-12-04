@@ -299,6 +299,7 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x = 0, int y = 0 )
 void wlserver_clear_dropdowns();
 void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY );
 void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays );
+std::pair<int, int> wlserver_get_layer_space();
 
 struct ClientCursorImage_t
 {

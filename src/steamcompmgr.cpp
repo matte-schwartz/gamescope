@@ -2410,6 +2410,14 @@ void MouseCursor::GetDesiredSize( int& nWidth, int &nHeight )
 	nHeight = nSize;
 }
 
+static void layer_overlay_fit( float &flRatio, float &flOffsetX, float &flOffsetY )
+{
+	auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
+	flRatio = std::min( currentOutputWidth / float( nSpaceWidth ), currentOutputHeight / float( nSpaceHeight ) );
+	flOffsetX = truncf( ( currentOutputWidth - nSpaceWidth * flRatio ) / 2.0f );
+	flOffsetY = truncf( ( currentOutputHeight - nSpaceHeight * flRatio ) / 2.0f );
+}
+
 void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, struct FrameInfo_t *frameInfo)
 {
 	if ( m_imageEmpty || wlserver.bCursorHidden )
@@ -2425,13 +2433,6 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
-
-	// Layer overlays have no window geometry and fill the nested space.
-	if ( win_is_layer_overlay( window ) )
-	{
-		sourceWidth = g_nNestedWidth;
-		sourceHeight = g_nNestedHeight;
-	}
 
 	if ( fit )
 	{
@@ -2454,10 +2455,22 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	float currentScaleRatio_y = 1.0;
 	int cursorOffsetX, cursorOffsetY;
 
-	calc_scale_factor(frameInfo->eUpscaleScaler, currentScaleRatio_x, currentScaleRatio_y, sourceWidth, sourceHeight);
+	const bool bLayerOverlay = win_is_layer_overlay( window );
+	if ( bLayerOverlay )
+	{
+		float flRatio, flOffsetX, flOffsetY;
+		layer_overlay_fit( flRatio, flOffsetX, flOffsetY );
+		currentScaleRatio_x = currentScaleRatio_y = flRatio;
+		cursorOffsetX = flOffsetX;
+		cursorOffsetY = flOffsetY;
+	}
+	else
+	{
+		calc_scale_factor(frameInfo->eUpscaleScaler, currentScaleRatio_x, currentScaleRatio_y, sourceWidth, sourceHeight);
 
-	cursorOffsetX = (currentOutputWidth - sourceWidth * currentScaleRatio_x) / 2.0f;
-	cursorOffsetY = (currentOutputHeight - sourceHeight * currentScaleRatio_y) / 2.0f;
+		cursorOffsetX = (currentOutputWidth - sourceWidth * currentScaleRatio_x) / 2.0f;
+		cursorOffsetY = (currentOutputHeight - sourceHeight * currentScaleRatio_y) / 2.0f;
+	}
 
 	// Actual point on scaled screen where the cursor hotspot should be.
 	// Compositing ignores the focused window's X11 origin, so the cursor
@@ -2473,7 +2486,7 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	scaledX = (winX - winOriginX) * currentScaleRatio_x + cursorOffsetX;
 	scaledY = (winY - winOriginY) * currentScaleRatio_y + cursorOffsetY;
 
-	if ( zoomScaleRatio != 1.0 )
+	if ( zoomScaleRatio != 1.0 && !bLayerOverlay )
 	{
 		scaledX += ((sourceWidth / 2) - winX) * currentScaleRatio_x;
 		scaledY += ((sourceHeight / 2) - winY) * currentScaleRatio_y;
@@ -2641,11 +2654,21 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 
 	if ( ( flags & PaintWindowFlag::NoScale ) && win_is_layer_overlay( w ) )
 	{
-		// Clients see the nested size through wl_output, so scale up from it.
-		sourceWidth = baseWidth = g_nNestedWidth;
-		sourceHeight = baseHeight = g_nNestedHeight;
+		float flRatio, flOffsetX, flOffsetY;
+		layer_overlay_fit( flRatio, flOffsetX, flOffsetY );
+		flOffsetX = truncf( flOffsetX + w->xdg().surface.nLayerX * flRatio );
+		flOffsetY = truncf( flOffsetY + w->xdg().surface.nLayerY * flRatio );
+
+		WindowTransform_t transform;
+		transform.currentScaleRatio = { flRatio, flRatio };
+		transform.scale = { 1.0f / flRatio, 1.0f / flRatio };
+		transform.offset = { -flOffsetX, -flOffsetY };
+		transform.focusedScale = transform.scale;
+		transform.focusedOffset = transform.offset;
+		return transform;
 	}
-	else if ( flags & PaintWindowFlag::NoScale )
+
+	if ( flags & PaintWindowFlag::NoScale )
 	{
 		sourceWidth = baseWidth = currentOutputWidth;
 		sourceHeight = baseHeight = currentOutputHeight;
@@ -2747,14 +2770,6 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 			drawXOffset = snap( drawXOffset + (((int)baseWidth / 2) - (cursor ? cursor->x() : 0)) * baseScaleRatio_x );
 			drawYOffset = snap( drawYOffset + (((int)baseHeight / 2) - (cursor ? cursor->y() : 0)) * baseScaleRatio_y );
 		}
-	}
-
-	if ( ( flags & PaintWindowFlag::NoScale ) && win_is_layer_overlay( w ) )
-	{
-		drawXOffset = truncf( drawXOffset + w->xdg().surface.nLayerX * currentScaleRatio_x );
-		drawYOffset = truncf( drawYOffset + w->xdg().surface.nLayerY * currentScaleRatio_y );
-		baseXOffset += w->xdg().surface.nLayerX * baseScaleRatio_x;
-		baseYOffset += w->xdg().surface.nLayerY * baseScaleRatio_y;
 	}
 
 	WindowTransform_t transform;
@@ -3026,19 +3041,16 @@ static bool is_any_focus_fading_out()
 	return false;
 }
 
-// The laser reads these, so follow the pointer's connector.
 static void update_layer_overlay_scaling( const struct FrameInfo_t *frameInfo )
 {
-	float flRatioX = 1.0f, flRatioY = 1.0f;
-	if ( g_nNestedWidth != (int)currentOutputWidth || g_nNestedHeight != (int)currentOutputHeight || globalScaleRatio != 1.0f )
-		calc_scale_factor( frameInfo->eUpscaleScaler, flRatioX, flRatioY, g_nNestedWidth, g_nNestedHeight );
-
-	layerOverlayScaleX = 1.0f / flRatioX;
-	layerOverlayScaleY = 1.0f / flRatioY;
-	layerOverlayOffsetX = -truncf( ( (int)currentOutputWidth - g_nNestedWidth * flRatioX ) / 2.0f );
-	layerOverlayOffsetY = -truncf( ( (int)currentOutputHeight - g_nNestedHeight * flRatioY ) / 2.0f );
+	float flRatio, flOffsetX, flOffsetY;
+	layer_overlay_fit( flRatio, flOffsetX, flOffsetY );
+	layerOverlayScaleX = layerOverlayScaleY = 1.0f / flRatio;
+	layerOverlayOffsetX = -flOffsetX;
+	layerOverlayOffsetY = -flOffsetY;
 }
 
+// The laser reads these, so follow the pointer's connector.
 static void update_touch_scaling( const struct FrameInfo_t *frameInfo, bool bBaseWindow = false )
 {
 	if ( !frameInfo->layers.count() )
