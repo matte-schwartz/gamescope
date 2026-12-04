@@ -134,6 +134,16 @@ extern float focusedWindowScaleY;
 extern float focusedWindowOffsetX;
 extern float focusedWindowOffsetY;
 
+extern float baseWindowScaleX;
+extern float baseWindowScaleY;
+extern float baseWindowOffsetX;
+extern float baseWindowOffsetY;
+
+extern float layerOverlayScaleX;
+extern float layerOverlayScaleY;
+extern float layerOverlayOffsetX;
+extern float layerOverlayOffsetY;
+
 extern GamescopeUpscaleFilter g_eActiveUpscaler;
 extern GamescopeUpscaleFilter g_eWantedUpscaler;
 extern int g_nActiveUpscaleSharpness;

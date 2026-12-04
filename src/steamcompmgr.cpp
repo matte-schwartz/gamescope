@@ -1119,6 +1119,14 @@ float			focusedWindowScaleX = 1.0f;
 float			focusedWindowScaleY = 1.0f;
 float			focusedWindowOffsetX = 0.0f;
 float			focusedWindowOffsetY = 0.0f;
+float			baseWindowScaleX = 1.0f;
+float			baseWindowScaleY = 1.0f;
+float			baseWindowOffsetX = 0.0f;
+float			baseWindowOffsetY = 0.0f;
+float			layerOverlayScaleX = 1.0f;
+float			layerOverlayScaleY = 1.0f;
+float			layerOverlayOffsetX = 0.0f;
+float			layerOverlayOffsetY = 0.0f;
 
 uint32_t		inputCounter;
 uint32_t		lastPublishedInputCounter;
@@ -2389,6 +2397,13 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
 
+	// Layer overlays have no window geometry and fill the nested space.
+	if ( win_is_layer_overlay( window ) )
+	{
+		sourceWidth = g_nNestedWidth;
+		sourceHeight = g_nNestedHeight;
+	}
+
 	if ( fit )
 	{
 		// If we have an override window, try to fit it in as long as it won't make our scale go below 1.0.
@@ -2590,7 +2605,13 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 	int32_t baseWidth, baseHeight;
 	float drawXOffset = 0, drawYOffset = 0;
 
-	if ( flags & PaintWindowFlag::NoScale )
+	if ( ( flags & PaintWindowFlag::NoScale ) && win_is_layer_overlay( w ) )
+	{
+		// Clients see the nested size through wl_output, so scale up from it.
+		sourceWidth = baseWidth = g_nNestedWidth;
+		sourceHeight = baseHeight = g_nNestedHeight;
+	}
+	else if ( flags & PaintWindowFlag::NoScale )
 	{
 		sourceWidth = baseWidth = currentOutputWidth;
 		sourceHeight = baseHeight = currentOutputHeight;
@@ -2964,7 +2985,19 @@ static bool is_any_focus_fading_out()
 }
 
 // The laser reads these, so follow the pointer's connector.
-static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
+static void update_layer_overlay_scaling( const struct FrameInfo_t *frameInfo )
+{
+	float flRatioX = 1.0f, flRatioY = 1.0f;
+	if ( g_nNestedWidth != (int)currentOutputWidth || g_nNestedHeight != (int)currentOutputHeight || globalScaleRatio != 1.0f )
+		calc_scale_factor( frameInfo->eUpscaleScaler, flRatioX, flRatioY, g_nNestedWidth, g_nNestedHeight );
+
+	layerOverlayScaleX = 1.0f / flRatioX;
+	layerOverlayScaleY = 1.0f / flRatioY;
+	layerOverlayOffsetX = -truncf( ( (int)currentOutputWidth - g_nNestedWidth * flRatioX ) / 2.0f );
+	layerOverlayOffsetY = -truncf( ( (int)currentOutputHeight - g_nNestedHeight * flRatioY ) / 2.0f );
+}
+
+static void update_touch_scaling( const struct FrameInfo_t *frameInfo, bool bBaseWindow = false )
 {
 	if ( !frameInfo->layers.count() )
 		return;
@@ -2973,6 +3006,14 @@ static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
 	focusedWindowScaleY = frameInfo->focusedWindowScale.y;
 	focusedWindowOffsetX = frameInfo->focusedWindowOffset.x;
 	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
+
+	if ( bBaseWindow )
+	{
+		baseWindowScaleX = focusedWindowScaleX;
+		baseWindowScaleY = focusedWindowScaleY;
+		baseWindowOffsetX = focusedWindowOffsetX;
+		baseWindowOffsetY = focusedWindowOffsetY;
+	}
 }
 
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
@@ -3352,7 +3393,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					flags |= PaintWindowFlag::BasePlane;
 				paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, flags);
 				if ( pFocus == GetCurrentMouseFocus() )
-					update_touch_scaling( &frameInfo );
+					update_touch_scaling( &frameInfo, true );
 				
 				// paint UI unless it's fully hidden, which it communicates to us through opacity=0
 				// we paint it to extract scaling coefficients above, then remove the layer if one was added
@@ -3391,7 +3432,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 					frameInfo.useSGSRLayer0 = eLayer0Filter == GamescopeUpscaleFilter::SGSR && needsScaling;
 				}
 				if ( pFocus == GetCurrentMouseFocus() )
-					update_touch_scaling( &frameInfo );
+					update_touch_scaling( &frameInfo, true );
 			}
 		}
 		else
@@ -3445,6 +3486,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 	// If we have any layers that aren't a cursor or overlay, then we have valid contents for presentation.
 	const bool bValidContents = frameInfo.layers.count() > 0;
+
+	if ( pFocus == GetCurrentMouseFocus() )
+		update_layer_overlay_scaling( &frameInfo );
 
 	if ( cv_paint_external_overlay_plane )
 	{
@@ -3537,8 +3581,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	}
 
 	// Draw cursor if we need to
-	// A layer surface has no window geometry for positioning the cursor.
-	if (input && !win_is_layer_overlay( input ) && ShouldDrawCursor() && cv_paint_cursor_plane) {
+	if (input && ShouldDrawCursor() && cv_paint_cursor_plane) {
 		pFocus->cursor->paint(
 			input, w == input ? fit : nullptr,
 			&frameInfo);
@@ -5309,25 +5352,33 @@ DumpFocusInfo()
 	}
 }
 
-// Topmost mapped layer surface whose keyboard interactivity requests input.
+static std::vector<steamcompmgr_win_t *>
+layer_overlays_top_down( global_focus_t *pFocus )
+{
+	std::vector<steamcompmgr_win_t *> overlays;
+	if ( !gamescope::VirtualConnectorIsSingleOutput() )
+		return overlays;
+
+	auto add = [&]( steamcompmgr_win_t *w )
+	{
+		if ( win_is_layer_overlay( w ) && w->xdg().surface.mapped && w->opacity )
+			overlays.push_back( w );
+	};
+	for ( auto iter = pFocus->extraExternalOverlayWindows.rbegin(); iter != pFocus->extraExternalOverlayWindows.rend(); ++iter )
+		add( *iter );
+	add( pFocus->externalOverlayWindow );
+	return overlays;
+}
+
 static steamcompmgr_win_t *
 pick_input_external_overlay( global_focus_t *pFocus )
 {
-	if ( !gamescope::VirtualConnectorIsSingleOutput() )
-		return nullptr;
-
-	auto wantsInput = []( steamcompmgr_win_t *w )
+	for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
 	{
-		return w && w->type == steamcompmgr_win_type_t::XDG && w->inputFocusMode && w->xdg().surface.mapped;
-	};
-
-	for ( auto iter = pFocus->extraExternalOverlayWindows.rbegin(); iter != pFocus->extraExternalOverlayWindows.rend(); ++iter )
-	{
-		if ( wantsInput( *iter ) )
-			return *iter;
+		if ( w->inputFocusMode == 1 )
+			return w;
 	}
-
-	return wantsInput( pFocus->externalOverlayWindow ) ? pFocus->externalOverlayWindow : nullptr;
+	return nullptr;
 }
 
 static void
@@ -5598,6 +5649,23 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	if ( pFocus == GetCurrentMouseFocus() )
 	{
 		static gamescope::VirtualConnectorKey_t s_ulPreviousGlobalFocusKey;
+
+		// Surface destruction clears these pointers on the Wayland thread.
+		wlserver_lock();
+		// Overlays painted below the input window must not take its pointer.
+		std::vector<struct wlr_surface *> pointerOverlays;
+		if ( pFocus->inputFocusWindow != pFocus->overlayWindow )
+		{
+			for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
+			{
+				if ( w == pFocus->inputFocusWindow )
+					break;
+				if ( w->main_surface() )
+					pointerOverlays.push_back( w->main_surface() );
+			}
+		}
+		wlserver_set_pointer_overlays( std::move( pointerOverlays ) );
+		wlserver_unlock();
 
 		// Tell wlserver about our keyboard/mouse focus.
 		if ( pFocus->inputFocusWindow   != previousLocalFocus.inputFocusWindow ||

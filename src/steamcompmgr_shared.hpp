@@ -58,7 +58,7 @@ struct wlserver_xdg_surface_info
 	steamcompmgr_win_t *win = nullptr;
 
 	std::atomic<bool> mapped = { false };
-	// Layer surfaces only: 1 requests pointer and keyboard input, 2 requests pointer input.
+	// Layer surfaces only: 1 requests exclusive pointer and keyboard input.
 	std::atomic<uint32_t> uLayerInputFocusMode = { 0 };
 
 	struct wl_list link;
