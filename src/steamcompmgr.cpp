@@ -5619,6 +5619,22 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			: pFocus->focusWindow;
 	}
 
+	if ( pFocus == GetCurrentMouseFocus() && pFocus->inputFocusWindow != pFocus->overlayWindow &&
+		 !win_is_layer_overlay( pFocus->inputFocusWindow ) )
+	{
+		wlserver_lock();
+		struct wlr_surface *pClicked = wlserver_get_clicked_overlay();
+		for ( steamcompmgr_win_t *w : layer_overlays_top_down( pFocus ) )
+		{
+			if ( pClicked && w->main_surface() == pClicked && w->inputFocusMode == 2 )
+			{
+				pFocus->keyboardFocusWindow = w;
+				break;
+			}
+		}
+		wlserver_unlock();
+	}
+
 	// TODO(strategy): multi-seat on Wayland side
 	if ( pFocus == GetCurrentFocus() )
 	{

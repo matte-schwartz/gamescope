@@ -244,14 +244,20 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
-			// Exclusive keyboard interactivity takes all input, otherwise the pointer is hit-tested.
 			uint32_t uInputFocusMode = 0;
-			if ( pixman_region32_not_empty( &wlr_surface->input_region ) &&
-				 pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE )
-				uInputFocusMode = 1;
+			if ( pixman_region32_not_empty( &wlr_surface->input_region ) )
+			{
+				if ( pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE )
+					uInputFocusMode = 1;
+				else if ( pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND )
+					uInputFocusMode = 2;
+			}
 
 			if ( wlserver_xdg_surface_info->uLayerInputFocusMode.exchange( uInputFocusMode ) != uInputFocusMode )
 				MakeFocusDirty();
+			// A later on-demand request needs a new click.
+			if ( uInputFocusMode != 2 && wlserver.clicked_overlay == wlr_surface )
+				wlserver.clicked_overlay = nullptr;
 
 			// The input region may have moved under a still cursor.
 			if ( wlserver_is_pointer_overlay( wlr_surface ) )
@@ -763,6 +769,8 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 	wlserver.current_dropdown_surfaces.erase( surf->wlr );
 	if ( std::erase( wlserver.pointer_overlays, surf->wlr ) )
 		wlserver_refresh_pointer_target();
+	if ( wlserver.clicked_overlay == surf->wlr )
+		wlserver.clicked_overlay = nullptr;
 
 	for (auto it = g_PendingCommits.begin(); it != g_PendingCommits.end();)
 	{
@@ -3459,6 +3467,13 @@ static void wlserver_refresh_pointer_target()
 	wlserver_update_pointer_focus( focus, sx, sy );
 }
 
+struct wlr_surface *wlserver_get_clicked_overlay()
+{
+	assert( wlserver_is_lock_held() );
+
+	return wlserver.clicked_overlay;
+}
+
 void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays )
 {
 	assert( wlserver_is_lock_held() );
@@ -3845,6 +3860,18 @@ void wlserver_fake_mouse_pos( double x, double y )
 void wlserver_mousebutton( int button, bool press, uint32_t time )
 {
 	assert( wlserver_is_lock_held() );
+
+	if ( press )
+	{
+		struct wlr_surface *pFocused = wlserver.wlr.seat->pointer_state.focused_surface;
+		struct wlr_surface *pClicked = wlserver_is_pointer_overlay( pFocused ) ? pFocused : nullptr;
+		if ( wlserver.clicked_overlay != pClicked )
+		{
+			wlserver.clicked_overlay = pClicked;
+			MakeFocusDirty();
+			nudge_steamcompmgr();
+		}
+	}
 
 	wlserver.bCursorHidden = !wlserver.bCursorHasImage;
 

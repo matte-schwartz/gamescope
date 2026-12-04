@@ -154,6 +154,7 @@ struct wlserver_t {
 	std::unordered_map<struct wlr_surface *, std::pair<int, int>> current_dropdown_surfaces;
 	// Topmost first so the first hit wins.
 	std::vector<struct wlr_surface *> pointer_overlays;
+	struct wlr_surface *clicked_overlay = nullptr;
 	double mouse_surface_cursorx = 0.0f;
 	double mouse_surface_cursory = 0.0f;
 	bool mouse_constraint_requires_warp = false;
@@ -295,6 +296,7 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x = 0, int y = 0 )
 void wlserver_clear_dropdowns();
 void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY );
 void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays );
+struct wlr_surface *wlserver_get_clicked_overlay();
 void wlserver_mousemotion( double x, double y, uint32_t time );
 void wlserver_mousehide();
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
