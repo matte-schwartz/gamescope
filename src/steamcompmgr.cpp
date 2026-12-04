@@ -5428,6 +5428,13 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			if ( focusable_window->xdg().surface.mapped && ulAppID != 0 &&
 				 std::find( focusable_appids.begin(), focusable_appids.end(), ulAppID ) == focusable_appids.end() )
 				focusable_appids.push_back( ulAppID );
+			// HACK: report a triplet with an id X11 never uses
+			if ( focusable_window->xdg().surface.mapped && ulAppID != 0 )
+			{
+				focusable_windows.push_back( 0x80000000ul | ( focusable_window->id() & 0x1ffffffful ) );
+				focusable_windows.push_back( ulAppID );
+				focusable_windows.push_back( focusable_window->pid );
+			}
 			continue;
 		}
 
