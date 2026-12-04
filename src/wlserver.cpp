@@ -119,6 +119,7 @@ static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewCon
 static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint();
 static void wlserver_refresh_pointer_target();
 static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface );
+static void wlserver_note_press( struct wlr_surface *pSurface );
 static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy );
 struct wlr_surface *wlserver_surface_to_main_surface( struct wlr_surface *pSurface );
 bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press );
@@ -436,8 +437,12 @@ static void wlserver_handle_pointer_button(struct wl_listener *listener, void *d
 	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, button );
 	struct wlr_pointer_button_event *event = (struct wlr_pointer_button_event *) data;
 
+	if ( event->state == WL_POINTER_BUTTON_STATE_PRESSED )
+		wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
 	wlr_seat_pointer_notify_button( wlserver.wlr.seat, event->time_msec, event->button, event->state );
 	wlserver_drag_anchor_release();
+	if ( event->state == WL_POINTER_BUTTON_STATE_RELEASED )
+		wlserver_refresh_pointer_target();
 }
 
 static void wlserver_handle_pointer_axis(struct wl_listener *listener, void *data)
@@ -3410,25 +3415,19 @@ static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface )
 	return std::find( wlserver.pointer_overlays.begin(), wlserver.pointer_overlays.end(), pSurface ) != wlserver.pointer_overlays.end();
 }
 
-static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, double *sx, double *sy )
+static void wlserver_focus_to_overlay( double x, double y, double *ox, double *oy )
+{
+	*ox = ( x / focusedWindowScaleX - focusedWindowOffsetX + layerOverlayOffsetX ) * layerOverlayScaleX;
+	*oy = ( y / focusedWindowScaleY - focusedWindowOffsetY + layerOverlayOffsetY ) * layerOverlayScaleY;
+}
+
+static struct wlr_surface *wlserver_overlay_hit( double x, double y, double *sx, double *sy )
 {
 	if ( wlserver.pointer_overlays.empty() || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
 		return nullptr;
 
-	double flOverlayX = ( x / focusedWindowScaleX - focusedWindowOffsetX + layerOverlayOffsetX ) * layerOverlayScaleX;
-	double flOverlayY = ( y / focusedWindowScaleY - focusedWindowOffsetY + layerOverlayOffsetY ) * layerOverlayScaleY;
-
-	// Crossing an overlay must not move an active drag to another surface.
-	struct wlr_surface *pFocused = wlserver.wlr.seat->pointer_state.focused_surface;
-	if ( wlserver_input_held() )
-	{
-		if ( !wlserver_is_pointer_overlay( pFocused ) )
-			return nullptr;
-		*sx = flOverlayX;
-		*sy = flOverlayY;
-		return pFocused;
-	}
-
+	double flOverlayX, flOverlayY;
+	wlserver_focus_to_overlay( x, y, &flOverlayX, &flOverlayY );
 	for ( struct wlr_surface *pOverlay : wlserver.pointer_overlays )
 	{
 		if ( pixman_region32_contains_point( &pOverlay->input_region, int( floor( flOverlayX ) ), int( floor( flOverlayY ) ), nullptr ) )
@@ -3440,6 +3439,33 @@ static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, doub
 	}
 
 	return nullptr;
+}
+
+static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, double *sx, double *sy )
+{
+	// Crossing an overlay must not move an active drag to another surface.
+	if ( wlserver_input_held() )
+	{
+		struct wlr_surface *pFocused = wlserver.wlr.seat->pointer_state.focused_surface;
+		if ( !wlserver_is_pointer_overlay( pFocused ) || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+			return nullptr;
+		wlserver_focus_to_overlay( x, y, sx, sy );
+		return pFocused;
+	}
+
+	return wlserver_overlay_hit( x, y, sx, sy );
+}
+
+// Remember the clicked overlay so keyboard focus survives pointer motion.
+static void wlserver_note_press( struct wlr_surface *pSurface )
+{
+	struct wlr_surface *pClicked = wlserver_is_pointer_overlay( pSurface ) ? pSurface : nullptr;
+	if ( wlserver.clicked_overlay == pClicked )
+		return;
+
+	wlserver.clicked_overlay = pClicked;
+	MakeFocusDirty();
+	nudge_steamcompmgr();
 }
 
 static struct wlr_surface *wlserver_pointer_target( double x, double y, double *sx, double *sy )
@@ -3864,16 +3890,7 @@ void wlserver_mousebutton( int button, bool press, uint32_t time )
 	assert( wlserver_is_lock_held() );
 
 	if ( press )
-	{
-		struct wlr_surface *pFocused = wlserver.wlr.seat->pointer_state.focused_surface;
-		struct wlr_surface *pClicked = wlserver_is_pointer_overlay( pFocused ) ? pFocused : nullptr;
-		if ( wlserver.clicked_overlay != pClicked )
-		{
-			wlserver.clicked_overlay = pClicked;
-			MakeFocusDirty();
-			nudge_steamcompmgr();
-		}
-	}
+		wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
 
 	wlserver.bCursorHidden = !wlserver.bCursorHasImage;
 
@@ -4020,9 +4037,16 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
-			auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
-			double sx = clamp( tx, 0.0, nWidth - 0.1 ), sy = clamp( ty, 0.0, nHeight - 0.1 );
-			wlserver_drag_anchor_apply( sx, sy );
+			double sx, sy;
+			if ( wlserver.touch_overlay_ids.count( touch_id ) )
+				wlserver_focus_to_overlay( tx, ty, &sx, &sy );
+			else
+			{
+				auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
+				sx = clamp( tx, 0.0, nWidth - 0.1 );
+				sy = clamp( ty, 0.0, nHeight - 0.1 );
+				wlserver_drag_anchor_apply( sx, sy );
+			}
 			wlr_seat_touch_notify_motion( wlserver.wlr.seat, time, touch_id, sx, sy );
 
 			if ( bAlwaysWarpCursor )
@@ -4073,8 +4097,16 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
 			double sx = tx, sy = ty;
-			wlserver_drag_anchor_apply( sx, sy );
-			wlr_seat_touch_notify_down( wlserver.wlr.seat, wlserver.mouse_focus_surface, time, touch_id, sx, sy );
+			struct wlr_surface *pTarget = wlserver_overlay_hit( tx, ty, &sx, &sy );
+			if ( pTarget )
+				wlserver.touch_overlay_ids.insert( touch_id );
+			else
+			{
+				pTarget = wlserver.mouse_focus_surface;
+				wlserver_drag_anchor_apply( sx, sy );
+			}
+			wlserver_note_press( pTarget );
+			wlr_seat_touch_notify_down( wlserver.wlr.seat, pTarget, time, touch_id, sx, sy );
 
 			wlserver.touch_down_ids.insert( touch_id );
 		}
@@ -4095,6 +4127,7 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 
 			if ( button != 0 && eMode < WLSERVER_BUTTON_COUNT && !wlserver.button_held[ eMode ] )
 			{
+				wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
 				wlr_seat_pointer_notify_button( wlserver.wlr.seat, time, button, WL_POINTER_BUTTON_STATE_PRESSED );
 				wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 
@@ -4137,9 +4170,11 @@ void wlserver_touchup( int touch_id, uint32_t time )
 	{
 		wlr_seat_touch_notify_up( wlserver.wlr.seat, time, touch_id );
 		wlserver.touch_down_ids.erase( touch_id );
+		wlserver.touch_overlay_ids.erase( touch_id );
 	}
 
 	wlserver_drag_anchor_release();
+	wlserver_refresh_pointer_target();
 	bump_input_counter();
 }
 

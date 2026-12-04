@@ -189,6 +189,7 @@ struct wlserver_t {
 	
 	bool button_held[ WLSERVER_BUTTON_COUNT ];
 	std::set <uint32_t> touch_down_ids;
+	std::set <uint32_t> touch_overlay_ids;
 
 	// Moves a client made to the surface under the pointer during the current
 	// press, taken back out of the pointer position so its root position holds.
