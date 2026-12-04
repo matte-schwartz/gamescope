@@ -2465,6 +2465,11 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	bool isFocusWindow = (window == m_ctx->focus.focusWindow);
 	int32_t winOriginX = isFocusWindow ? 0 : window->GetGeometry().nX;
 	int32_t winOriginY = isFocusWindow ? 0 : window->GetGeometry().nY;
+	if ( win_is_layer_overlay( window ) )
+	{
+		winOriginX = -window->xdg().surface.nLayerX;
+		winOriginY = -window->xdg().surface.nLayerY;
+	}
 	scaledX = (winX - winOriginX) * currentScaleRatio_x + cursorOffsetX;
 	scaledY = (winY - winOriginY) * currentScaleRatio_y + cursorOffsetY;
 
@@ -2742,6 +2747,14 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 			drawXOffset = snap( drawXOffset + (((int)baseWidth / 2) - (cursor ? cursor->x() : 0)) * baseScaleRatio_x );
 			drawYOffset = snap( drawYOffset + (((int)baseHeight / 2) - (cursor ? cursor->y() : 0)) * baseScaleRatio_y );
 		}
+	}
+
+	if ( ( flags & PaintWindowFlag::NoScale ) && win_is_layer_overlay( w ) )
+	{
+		drawXOffset = truncf( drawXOffset + w->xdg().surface.nLayerX * currentScaleRatio_x );
+		drawYOffset = truncf( drawYOffset + w->xdg().surface.nLayerY * currentScaleRatio_y );
+		baseXOffset += w->xdg().surface.nLayerX * baseScaleRatio_x;
+		baseYOffset += w->xdg().surface.nLayerY * baseScaleRatio_y;
 	}
 
 	WindowTransform_t transform;

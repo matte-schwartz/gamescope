@@ -245,6 +245,24 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
+			auto place = []( bool bStart, bool bEnd, int32_t nSpace, int32_t nSize, int32_t nMarginStart, int32_t nMarginEnd )
+			{
+				if ( bStart && !bEnd )
+					return nMarginStart;
+				if ( bEnd && !bStart )
+					return nSpace - nSize - nMarginEnd;
+				if ( bStart && bEnd )
+					return nMarginStart + ( nSpace - nMarginStart - nMarginEnd - nSize ) / 2;
+				return ( nSpace - nSize ) / 2;
+			};
+			const auto &state = pLayerSurface->current;
+			wlserver_xdg_surface_info->nLayerX = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+				g_nNestedWidth, wlr_surface->current.width, state.margin.left, state.margin.right );
+			wlserver_xdg_surface_info->nLayerY = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+				g_nNestedHeight, wlr_surface->current.height, state.margin.top, state.margin.bottom );
+			if ( wlr_surface == wlserver.mouse_focus_surface )
+				std::tie( wlserver.nMouseFocusLayerX, wlserver.nMouseFocusLayerY ) = std::pair{ wlserver_xdg_surface_info->nLayerX.load(), wlserver_xdg_surface_info->nLayerY.load() };
+
 			uint32_t uInputFocusMode = 0;
 			if ( pixman_region32_not_empty( &wlr_surface->input_region ) )
 			{
@@ -3554,10 +3572,19 @@ static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface )
 	return std::find( wlserver.pointer_overlays.begin(), wlserver.pointer_overlays.end(), pSurface ) != wlserver.pointer_overlays.end();
 }
 
-static void wlserver_focus_to_overlay( double x, double y, double *ox, double *oy )
+static std::pair<int32_t, int32_t> wlserver_layer_position( struct wlr_surface *pSurface )
 {
-	*ox = ( x / focusedWindowScaleX - focusedWindowOffsetX + layerOverlayOffsetX ) * layerOverlayScaleX;
-	*oy = ( y / focusedWindowScaleY - focusedWindowOffsetY + layerOverlayOffsetY ) * layerOverlayScaleY;
+	wlserver_wl_surface_info *pInfo = pSurface ? get_wl_surface_info( pSurface ) : nullptr;
+	if ( !pInfo || !pInfo->xdg_surface || !pInfo->xdg_surface->layer_surface )
+		return { 0, 0 };
+	return { pInfo->xdg_surface->nLayerX.load(), pInfo->xdg_surface->nLayerY.load() };
+}
+
+static void wlserver_focus_to_overlay( struct wlr_surface *pOverlay, double x, double y, double *ox, double *oy )
+{
+	auto [nLayerX, nLayerY] = wlserver_layer_position( pOverlay );
+	*ox = ( x / focusedWindowScaleX - focusedWindowOffsetX + layerOverlayOffsetX ) * layerOverlayScaleX - nLayerX;
+	*oy = ( y / focusedWindowScaleY - focusedWindowOffsetY + layerOverlayOffsetY ) * layerOverlayScaleY - nLayerY;
 }
 
 static struct wlr_surface *wlserver_overlay_hit( double x, double y, double *sx, double *sy )
@@ -3565,10 +3592,10 @@ static struct wlr_surface *wlserver_overlay_hit( double x, double y, double *sx,
 	if ( wlserver.pointer_overlays.empty() || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
 		return nullptr;
 
-	double flOverlayX, flOverlayY;
-	wlserver_focus_to_overlay( x, y, &flOverlayX, &flOverlayY );
 	for ( struct wlr_surface *pOverlay : wlserver.pointer_overlays )
 	{
+		double flOverlayX, flOverlayY;
+		wlserver_focus_to_overlay( pOverlay, x, y, &flOverlayX, &flOverlayY );
 		if ( pixman_region32_contains_point( &pOverlay->input_region, int( floor( flOverlayX ) ), int( floor( flOverlayY ) ), nullptr ) )
 		{
 			*sx = flOverlayX;
@@ -3588,7 +3615,7 @@ static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, doub
 		struct wlr_surface *pFocused = wlserver.wlr.seat->pointer_state.focused_surface;
 		if ( !wlserver_is_pointer_overlay( pFocused ) || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
 			return nullptr;
-		wlserver_focus_to_overlay( x, y, sx, sy );
+		wlserver_focus_to_overlay( pFocused, x, y, sx, sy );
 		return pFocused;
 	}
 
@@ -3678,13 +3705,14 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 			double flY = wlserver.mouse_surface_cursory;
 			if ( bIsOverlay )
 			{
-				flX = ( flX / baseWindowScaleX - baseWindowOffsetX + layerOverlayOffsetX ) * layerOverlayScaleX;
-				flY = ( flY / baseWindowScaleY - baseWindowOffsetY + layerOverlayOffsetY ) * layerOverlayScaleY;
+				auto [nLayerX, nLayerY] = wlserver_layer_position( wlrsurface );
+				flX = ( flX / baseWindowScaleX - baseWindowOffsetX + layerOverlayOffsetX ) * layerOverlayScaleX - nLayerX;
+				flY = ( flY / baseWindowScaleY - baseWindowOffsetY + layerOverlayOffsetY ) * layerOverlayScaleY - nLayerY;
 			}
 			else
 			{
-				flX = ( flX / layerOverlayScaleX - layerOverlayOffsetX + baseWindowOffsetX ) * baseWindowScaleX;
-				flY = ( flY / layerOverlayScaleY - layerOverlayOffsetY + baseWindowOffsetY ) * baseWindowScaleY;
+				flX = ( ( flX + wlserver.nMouseFocusLayerX ) / layerOverlayScaleX - layerOverlayOffsetX + baseWindowOffsetX ) * baseWindowScaleX;
+				flY = ( ( flY + wlserver.nMouseFocusLayerY ) / layerOverlayScaleY - layerOverlayOffsetY + baseWindowOffsetY ) * baseWindowScaleY;
 			}
 			auto [nNewWidth, nNewHeight] = wlserver_get_surface_extent( wlrsurface );
 			x = std::clamp( int( flX ), 0, std::max( nNewWidth - 1, 0 ) );
@@ -3693,6 +3721,7 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 
 		wlserver.mouse_focus_surface = wlrsurface;
 		wlserver.bMouseFocusIsOverlay = bIsOverlay;
+		std::tie( wlserver.nMouseFocusLayerX, wlserver.nMouseFocusLayerY ) = wlserver_layer_position( wlrsurface );
 
 		auto [nWidth, nHeight] = wlserver_get_surface_extent( wlrsurface );
 
@@ -4178,8 +4207,9 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
 			double sx, sy;
-			if ( wlserver.touch_overlay_ids.count( touch_id ) )
-				wlserver_focus_to_overlay( tx, ty, &sx, &sy );
+			struct wlr_touch_point *pPoint = wlr_seat_touch_get_point( wlserver.wlr.seat, touch_id );
+			if ( wlserver.touch_overlay_ids.count( touch_id ) && pPoint )
+				wlserver_focus_to_overlay( pPoint->surface, tx, ty, &sx, &sy );
 			else
 			{
 				auto [nWidth, nHeight] = wlserver_get_cursor_bounds();

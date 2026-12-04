@@ -150,6 +150,8 @@ struct wlserver_t {
 	
 	struct wlr_surface *mouse_focus_surface;
 	bool bMouseFocusIsOverlay = false;
+	int32_t nMouseFocusLayerX = 0;
+	int32_t nMouseFocusLayerY = 0;
 	struct wlr_surface *kb_focus_surface;
 	std::unordered_map<struct wlr_surface *, std::pair<int, int>> current_dropdown_surfaces;
 	// Topmost first so the first hit wins.
