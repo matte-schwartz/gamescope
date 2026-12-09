@@ -3077,6 +3077,12 @@ static void paint_pipewire()
 	static uint64_t s_ulLastOverrideCommitId = 0;
 	static uint64_t s_ulLastUnderlayCommitId = 0;
 	static uint64_t s_ulLastDecorationCommitId = 0;
+	static uint32_t s_uLastExternalOverlayOpacity = 0;
+
+	steamcompmgr_win_t *pExternalOverlay = ( !ulFocusAppId && pFocus->externalOverlayWindow && pFocus->externalOverlayWindow->opacity )
+		? pFocus->externalOverlayWindow : nullptr;
+	// Only its visibility is compared, it repaints constantly and each commit would push a frame.
+	const uint32_t uExternalOverlayOpacity = window_last_done_commit_id( pExternalOverlay ) ? pExternalOverlay->opacity : 0;
 
 	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
@@ -3093,13 +3099,15 @@ static void paint_pipewire()
 	if ( ulFocusCommitId == s_ulLastFocusCommitId &&
 	     ulOverrideCommitId == s_ulLastOverrideCommitId &&
 	     ulUnderlayCommitId == s_ulLastUnderlayCommitId &&
-	     ulDecorationCommitId == s_ulLastDecorationCommitId )
+	     ulDecorationCommitId == s_ulLastDecorationCommitId &&
+	     uExternalOverlayOpacity == s_uLastExternalOverlayOpacity )
 		return;
 
 	s_ulLastFocusCommitId = ulFocusCommitId;
 	s_ulLastOverrideCommitId = ulOverrideCommitId;
 	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
 	s_ulLastDecorationCommitId = ulDecorationCommitId;
+	s_uLastExternalOverlayOpacity = uExternalOverlayOpacity;
 
 	uint32_t uWidth = s_pPipewireBuffer->texture->width();
 	uint32_t uHeight = s_pPipewireBuffer->texture->height();
@@ -3115,8 +3123,9 @@ static void paint_pipewire()
 	// Paint the windows we have onto the Pipewire stream.
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
 
-	// Leave room for the overlay painted below.
-	const int nReservedLayers = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0;
+	// Leave room for the overlays painted below.
+	const int nReservedLayers = ( ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0 ) +
+		( pExternalOverlay ? 1 : 0 );
 	frameInfo.nReservedLayers = nReservedLayers;
 
 	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, PaintWindowFlag::SurfaceTree, 1.0f, fit );
@@ -3137,6 +3146,22 @@ static void paint_pipewire()
 
 			if ( decoration->opacity )
 				paint_window( pFocus, decoration, pFocus->focusWindow, &frameInfo, nullptr, PaintWindowFlag::NoFilter, 1.0f, decoration );
+		}
+	}
+
+	if ( pExternalOverlay )
+	{
+		gamescope::Rc<commit_t> lastCommit;
+		get_window_last_done_commit( pExternalOverlay, lastCommit );
+
+		FrameInfo_t::Layer_t *pLayer = paint_window_commit( lastCommit, pExternalOverlay, pExternalOverlay, &frameInfo, nullptr,
+			PaintWindowFlag::NoScale | PaintWindowFlag::NoFilter | ( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 ) );
+
+		// It is unscaled on the output, so it follows the output's scale into the stream.
+		if ( pLayer )
+		{
+			pLayer->scale.x *= uBackupWidth / float( uWidth );
+			pLayer->scale.y *= uBackupHeight / float( uHeight );
 		}
 	}
 
