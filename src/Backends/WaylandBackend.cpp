@@ -149,22 +149,35 @@ namespace gamescope
 
     inline std::optional<WaylandPlaneState> ClipPlane( const WaylandPlaneState &state )
     {
-        int32_t nClippedDstWidth  = std::min<int32_t>( g_nOutputWidth,  state.nDstWidth  + state.nDestX ) - state.nDestX;
-        int32_t nClippedDstHeight = std::min<int32_t>( g_nOutputHeight, state.nDstHeight + state.nDestY ) - state.nDestY;
+        // Subsurfaces are not clipped to their parent, so trim every edge to the output.
+        int32_t nClippedX = std::max<int32_t>( state.nDestX, 0 );
+        int32_t nClippedY = std::max<int32_t>( state.nDestY, 0 );
+        int32_t nClippedDstWidth  = std::min<int32_t>( g_nOutputWidth,  state.nDstWidth  + state.nDestX ) - nClippedX;
+        int32_t nClippedDstHeight = std::min<int32_t>( g_nOutputHeight, state.nDstHeight + state.nDestY ) - nClippedY;
 
-        // A plane that starts past the edge of the output clips away to nothing.
+        // A plane that lies entirely outside the output clips away to nothing.
         // Viewport source and destination sizes must be positive, so present no buffer at all.
         if ( nClippedDstWidth <= 0 || nClippedDstHeight <= 0 )
             return std::nullopt;
 
-        double flClippedSrcWidth  = state.flSrcWidth  * ( nClippedDstWidth  / double( state.nDstWidth ) );
-        double flClippedSrcHeight = state.flSrcHeight * ( nClippedDstHeight / double( state.nDstHeight ) );
+        double flSrcPerDstX = state.flSrcWidth  / state.nDstWidth;
+        double flSrcPerDstY = state.flSrcHeight / state.nDstHeight;
+
+        // Snap the origin down to wl_fixed so the rounded source can't reach past the buffer.
+        double flClippedSrcX = floor( ( state.flSrcX + ( nClippedX - state.nDestX ) * flSrcPerDstX ) * 256.0 ) / 256.0;
+        double flClippedSrcY = floor( ( state.flSrcY + ( nClippedY - state.nDestY ) * flSrcPerDstY ) * 256.0 ) / 256.0;
+        double flClippedSrcRight  = state.flSrcX + ( nClippedX + nClippedDstWidth  - state.nDestX ) * flSrcPerDstX;
+        double flClippedSrcBottom = state.flSrcY + ( nClippedY + nClippedDstHeight - state.nDestY ) * flSrcPerDstY;
 
         WaylandPlaneState outState = state;
+        outState.nDestX      = nClippedX;
+        outState.nDestY      = nClippedY;
         outState.nDstWidth   = nClippedDstWidth;
         outState.nDstHeight  = nClippedDstHeight;
-        outState.flSrcWidth  = flClippedSrcWidth;
-        outState.flSrcHeight = flClippedSrcHeight;
+        outState.flSrcX      = flClippedSrcX;
+        outState.flSrcY      = flClippedSrcY;
+        outState.flSrcWidth  = flClippedSrcRight  - flClippedSrcX;
+        outState.flSrcHeight = flClippedSrcBottom - flClippedSrcY;
         return outState;
     }
 
