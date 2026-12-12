@@ -1,5 +1,6 @@
 #pragma once
 
+#include "WaylandClient.h"
 #include "../rc.h"
 
 #include <cassert>
@@ -51,6 +52,8 @@ namespace gamescope::WaylandServer
 			: m_resource{ desc.resource }
 			, m_version{ desc.version }
 		{
+			if ( WaylandClient *client = WaylandClient::FromWlClient( wl_resource_get_client( desc.resource ) ) )
+				m_display = client->GetDisplay();
 		}
 
 		~WaylandResource()
@@ -127,6 +130,8 @@ namespace gamescope::WaylandServer
 
 			return wl_resource_get_client( m_resource );
 		}
+		// Kept past the resource, which is how commands queued by it find their thread.
+		WaylandDisplay *GetDisplay() const { return m_display; }
 		wl_resource *GetResource() const { return m_resource; }
 		uint32_t     GetVersion()  const { return m_version; }
 
@@ -144,6 +149,7 @@ namespace gamescope::WaylandServer
 	protected:
 		wl_resource *m_resource = nullptr;
 		uint32_t m_version = 0;
+		WaylandDisplay *m_display = nullptr;
 	};
 
 }

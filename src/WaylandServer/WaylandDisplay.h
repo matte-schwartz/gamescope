@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WaylandClient.h"
+#include "WaylandListener.h"
 #include "../Utils/CommandThread.h"
 #include "../log.hpp"
 #include "../waitable.h"
@@ -22,7 +24,13 @@ namespace gamescope::WaylandServer
 			, m_eventLoop{ wl_display_get_event_loop( m_display ) }
 			, m_fd{ wl_event_loop_get_fd( m_eventLoop ) }
 			, m_thread{ [this](){ this->OnService(); } }
+			, m_listenerClientCreated{ [this]( void *data )
+			{
+				OnClientCreated( reinterpret_cast<wl_client *>( data ) );
+			} }
 		{
+			wl_display_add_client_created_listener( m_display, m_listenerClientCreated.Get() );
+
 			Emit( [](){ pthread_setname_np( pthread_self(), "gamescope-wlcmd" ); } );
 		}
 
@@ -90,6 +98,11 @@ namespace gamescope::WaylandServer
 		const char *GetSocketName() const { return m_socketName; }
 
 	private:
+		void OnClientCreated( wl_client *client )
+		{
+			new WaylandClient{ this, client };
+		}
+
 		void OnService()
 		{
 			if ( m_display )
@@ -103,6 +116,8 @@ namespace gamescope::WaylandServer
 		char m_socketName[32]{};
 
 		CommandThread m_thread;
+
+		WaylandListener m_listenerClientCreated;
 	};
 
 }
