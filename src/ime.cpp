@@ -588,8 +588,8 @@ static void manager_handle_create_input_method(struct wl_client *client, struct 
 	wl_resource_set_user_data(ime->resource, ime);
 	gamescope_input_method_send_done(ime->resource, ime->serial);
 
-	ime->ime_reset_ime_keyboard_event_source = wl_event_loop_add_timer(manager->server->event_loop, reset_ime_keyboard, ime);
-	ime->ime_release_ime_keypress_event_source = wl_event_loop_add_timer(manager->server->event_loop, release_key_if_needed, ime);
+	ime->ime_reset_ime_keyboard_event_source = wl_event_loop_add_timer(manager->server->display->GetEventLoop(), reset_ime_keyboard, ime);
+	ime->ime_release_ime_keypress_event_source = wl_event_loop_add_timer(manager->server->display->GetEventLoop(), release_key_if_needed, ime);
 }
 
 struct wlserver_input_method *create_local_ime()
@@ -607,8 +607,8 @@ struct wlserver_input_method *create_local_ime()
 
 	wlr_keyboard_set_repeat_info(&ime->keyboard, 0, 0);
 
-	ime->ime_reset_ime_keyboard_event_source = wl_event_loop_add_timer(global_manager->server->event_loop, reset_ime_keyboard, ime);
-	ime->ime_release_ime_keypress_event_source = wl_event_loop_add_timer(global_manager->server->event_loop, release_key_if_needed, ime);
+	ime->ime_reset_ime_keyboard_event_source = wl_event_loop_add_timer(global_manager->server->display->GetEventLoop(), reset_ime_keyboard, ime);
+	ime->ime_release_ime_keypress_event_source = wl_event_loop_add_timer(global_manager->server->display->GetEventLoop(), release_key_if_needed, ime);
 
 	return ime;
 }
@@ -648,8 +648,8 @@ void create_ime_manager(struct wlserver_t *wlserver)
 {
 	struct wlserver_input_method_manager *manager = new wlserver_input_method_manager();
 	manager->server = wlserver;
-	manager->global = wl_global_create(wlserver->display, &gamescope_input_method_manager_interface, IME_MANAGER_VERSION, manager, manager_bind);
-	manager->ime_reset_keyboard_event_source = wl_event_loop_add_timer(wlserver->event_loop, reset_keyboard, wlserver);
+	manager->global = wl_global_create(wlserver->display->GetWlDisplay(), &gamescope_input_method_manager_interface, IME_MANAGER_VERSION, manager, manager_bind);
+	manager->ime_reset_keyboard_event_source = wl_event_loop_add_timer(wlserver->display->GetEventLoop(), reset_keyboard, wlserver);
 
 	global_manager = manager;
 }

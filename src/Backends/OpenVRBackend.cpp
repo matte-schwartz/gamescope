@@ -1195,15 +1195,16 @@ namespace gamescope
             uint32_t uButton = m_uHeldMouseButton;
             m_uHeldMouseButton = 0;
 
-            wlserver_lock();
-            if ( uButton == BTN_LEFT )
+            wlserver.display->EmitAndWait( [&]
             {
-                wlserver_touchup( 0, ++m_uFakeTimestamp );
-                wlserver_touchframe();
-            }
-            else
-                wlserver_mousebutton( uButton, false, ++m_uFakeTimestamp );
-            wlserver_unlock();
+                if ( uButton == BTN_LEFT )
+                {
+                    wlserver_touchup( 0, ++m_uFakeTimestamp );
+                    wlserver_touchframe();
+                }
+                else
+                    wlserver_mousebutton( uButton, false, ++m_uFakeTimestamp );
+            } );
         }
 
         void ProcessVRInput()
@@ -1368,9 +1369,7 @@ namespace gamescope
 
                                 vDelta *= float(cv_vr_trackpad_sensitivity);
 
-                                wlserver_lock();
-                                wlserver_mousemotion(vDelta.x, vDelta.y, ++m_uFakeTimestamp);
-                                wlserver_unlock();
+                                wlserver.display->EmitAndWait( [&] { wlserver_mousemotion(vDelta.x, vDelta.y, ++m_uFakeTimestamp); } );
                             }
                         }
                         else
@@ -1472,15 +1471,11 @@ namespace gamescope
                                     uint64_t ulClickTime = ulNow - m_ulMouseDownTime;
                                     if (ulClickTime <= cv_vr_trackpad_click_time && flMaxAbsTotalDelta <= cv_vr_trackpad_click_max_delta)
                                     {
-                                        wlserver_lock();
-                                        wlserver_mousebutton(BTN_LEFT, true, ++m_uFakeTimestamp);
-                                        wlserver_unlock();
+                                        wlserver.display->EmitAndWait( [&] { wlserver_mousebutton(BTN_LEFT, true, ++m_uFakeTimestamp); } );
 
                                         sleep_for_nanos(g_SteamCompMgrLimitedAppRefreshCycle + 1'000'000);
 
-                                        wlserver_lock();
-                                        wlserver_mousebutton(BTN_LEFT, false, ++m_uFakeTimestamp);
-                                        wlserver_unlock();
+                                        wlserver.display->EmitAndWait( [&] { wlserver_mousebutton(BTN_LEFT, false, ++m_uFakeTimestamp); } );
                                     }
                                     else
                                     {
@@ -1491,27 +1486,28 @@ namespace gamescope
                             else
                             {
                                 bool bDown = vrEvent.eventType == vr::VREvent_MouseButtonDown;
-                                wlserver_lock();
-                                if (vrEvent.data.mouse.button == vr::VRMouseButton_Left)
+                                wlserver.display->EmitAndWait( [&]
                                 {
-                                    m_uHeldMouseButton = bDown ? BTN_LEFT : 0;
-                                    if (bDown)
-                                        wlserver_touchdown(flX, flY, 0, ++m_uFakeTimestamp);
-                                    else
-                                        wlserver_touchup(0, ++m_uFakeTimestamp);
-                                    wlserver_touchframe();
-                                }
-                                else if (vrEvent.data.mouse.button == vr::VRMouseButton_Right)
-                                {
-                                    m_uHeldMouseButton = bDown ? BTN_RIGHT : 0;
-                                    wlserver_mousebutton(BTN_RIGHT, bDown, ++m_uFakeTimestamp);
-                                }
-                                else if (vrEvent.data.mouse.button == vr::VRMouseButton_Middle)
-                                {
-                                    m_uHeldMouseButton = bDown ? BTN_MIDDLE : 0;
-                                    wlserver_mousebutton(BTN_MIDDLE, bDown, ++m_uFakeTimestamp);
-                                }
-                                wlserver_unlock();
+                                    if (vrEvent.data.mouse.button == vr::VRMouseButton_Left)
+                                    {
+                                        m_uHeldMouseButton = bDown ? BTN_LEFT : 0;
+                                        if (bDown)
+                                            wlserver_touchdown(flX, flY, 0, ++m_uFakeTimestamp);
+                                        else
+                                            wlserver_touchup(0, ++m_uFakeTimestamp);
+                                        wlserver_touchframe();
+                                    }
+                                    else if (vrEvent.data.mouse.button == vr::VRMouseButton_Right)
+                                    {
+                                        m_uHeldMouseButton = bDown ? BTN_RIGHT : 0;
+                                        wlserver_mousebutton(BTN_RIGHT, bDown, ++m_uFakeTimestamp);
+                                    }
+                                    else if (vrEvent.data.mouse.button == vr::VRMouseButton_Middle)
+                                    {
+                                        m_uHeldMouseButton = bDown ? BTN_MIDDLE : 0;
+                                        wlserver_mousebutton(BTN_MIDDLE, bDown, ++m_uFakeTimestamp);
+                                    }
+                                } );
                             }
                         }
                     }
@@ -1524,9 +1520,7 @@ namespace gamescope
 
                         float flX = -vrEvent.data.scroll.xdelta * m_flScrollSpeed;
                         float flY = -vrEvent.data.scroll.ydelta * m_flScrollSpeed;
-                        wlserver_lock();
-                        wlserver_mousewheel(flX, flY, ++m_uFakeTimestamp);
-                        wlserver_unlock();
+                        wlserver.display->EmitAndWait( [&] { wlserver_mousewheel(flX, flY, ++m_uFakeTimestamp); } );
                         bDidScrollThisFrame = true;
                     }
                     break;
@@ -1556,21 +1550,23 @@ namespace gamescope
                 // Unless a scroll happened this frame. Then, skip the cursor move because it causes the scroll to be dropped.
                 bool bAlwaysMoveCursor = !bDidScrollThisFrame && (GetTouchClickMode() == TouchClickModes::Passthrough) && cv_vr_always_warp_cursor;
 
-                wlserver_lock();
-                wlserver_touchmotion(flTouchMoveX, flTouchMoveY, 0, ++m_uFakeTimestamp, bAlwaysMoveCursor);
-                wlserver_touchframe();
-                wlserver_unlock();
+                wlserver.display->EmitAndWait( [&]
+                {
+                    wlserver_touchmotion(flTouchMoveX, flTouchMoveY, 0, ++m_uFakeTimestamp, bAlwaysMoveCursor);
+                    wlserver_touchframe();
+                } );
             }
         }
 
         void UpdateFeatures()
         {
-            wlserver_lock();
-            for ( const auto &control : wlserver.gamescope_controls )
+            wlserver.display->EmitAndWait( [&]
             {
-                wlserver_send_gamescope_control( control );
-            }
-            wlserver_unlock();
+                for ( const auto &control : wlserver.gamescope_controls )
+                {
+                    wlserver_send_gamescope_control( control );
+                }
+            } );
         }
 
         std::string m_szOverlayKey;

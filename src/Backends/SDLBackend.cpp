@@ -701,21 +701,20 @@ namespace gamescope
 					{
 						if ( g_bWindowFocused )
 						{
-							wlserver_lock();
-							wlserver_mousemotion( event.motion.xrel, event.motion.yrel, fake_timestamp );
-							wlserver_unlock();
+							wlserver.display->EmitAndWait( [&] { wlserver_mousemotion( event.motion.xrel, event.motion.yrel, fake_timestamp ); } );
 						}
 					}
 					else
 					{
-						wlserver_lock();
-						wlserver_touchmotion(
-							event.motion.x / float(g_nOutputWidthPts),
-							event.motion.y / float(g_nOutputHeightPts),
-							0,
-							fake_timestamp );
-						wlserver_touchframe();
-						wlserver_unlock();
+						wlserver.display->EmitAndWait( [&]
+						{
+							wlserver_touchmotion(
+								event.motion.x / float(g_nOutputWidthPts),
+								event.motion.y / float(g_nOutputHeightPts),
+								0,
+								fake_timestamp );
+							wlserver_touchframe();
+						} );
 					}
 				}
 				break;
@@ -723,46 +722,48 @@ namespace gamescope
 				case SDL_MOUSEBUTTONDOWN:
 				case SDL_MOUSEBUTTONUP:
 				{
-					wlserver_lock();
-					wlserver_mousebutton( SDLButtonToLinuxButton( event.button.button ),
-										event.button.state == SDL_PRESSED,
-										fake_timestamp );
-					wlserver_unlock();
+					wlserver.display->EmitAndWait( [&]
+					{
+						wlserver_mousebutton( SDLButtonToLinuxButton( event.button.button ),
+											event.button.state == SDL_PRESSED,
+											fake_timestamp );
+					} );
 				}
 				break;
 
 				case SDL_MOUSEWHEEL:
 				{
-					wlserver_lock();
-					wlserver_mousewheel( -event.wheel.x, -event.wheel.y, fake_timestamp );
-					wlserver_unlock();
+					wlserver.display->EmitAndWait( [&] { wlserver_mousewheel( -event.wheel.x, -event.wheel.y, fake_timestamp ); } );
 				}
 				break;
 
 				case SDL_FINGERMOTION:
 				{
-					wlserver_lock();
-					wlserver_touchmotion( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
-					wlserver_touchframe();
-					wlserver_unlock();
+					wlserver.display->EmitAndWait( [&]
+					{
+						wlserver_touchmotion( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
+						wlserver_touchframe();
+					} );
 				}
 				break;
 
 				case SDL_FINGERDOWN:
 				{
-					wlserver_lock();
-					wlserver_touchdown( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
-					wlserver_touchframe();
-					wlserver_unlock();
+					wlserver.display->EmitAndWait( [&]
+					{
+						wlserver_touchdown( event.tfinger.x, event.tfinger.y, event.tfinger.fingerId, fake_timestamp );
+						wlserver_touchframe();
+					} );
 				}
 				break;
 
 				case SDL_FINGERUP:
 				{
-					wlserver_lock();
-					wlserver_touchup( event.tfinger.fingerId, fake_timestamp );
-					wlserver_touchframe();
-					wlserver_unlock();
+					wlserver.display->EmitAndWait( [&]
+					{
+						wlserver_touchup( event.tfinger.fingerId, fake_timestamp );
+						wlserver_touchframe();
+					} );
 				}
 				break;
 
@@ -843,9 +844,7 @@ namespace gamescope
 					if ( event.key.repeat )
 						break;
 
-					wlserver_lock();
-					wlserver_key( key, event.type == SDL_KEYDOWN, fake_timestamp );
-					wlserver_unlock();
+					wlserver.display->EmitAndWait( [&] { wlserver_key( key, event.type == SDL_KEYDOWN, fake_timestamp ); } );
 				}
 				break;
 

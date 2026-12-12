@@ -79,9 +79,7 @@ public:
 
 	void hide()
 	{
-		wlserver_lock();
-		wlserver_mousehide();
-		wlserver_unlock( false );
+		wlserver.display->EmitAndWait( [&] { wlserver_mousehide(); } );
 		checkSuspension();
 	}
 
