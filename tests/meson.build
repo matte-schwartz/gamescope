@@ -8,7 +8,7 @@ endforeach
 
 gamescope_tests = executable(
 	'gamescope_tests',
-	unittest_src + ['../src/color_helpers.cpp', '../src/edid.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_edid.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_rc.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_command_thread.cpp', 'test_wayland_display.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
+	unittest_src + ['../src/color_helpers.cpp', '../src/edid.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_edid.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_rc.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_command_thread.cpp', 'test_wayland_display.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_region.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
 	include_directories: [srcdir, sol2_include],
 	dependencies: [catch2_dep, luajit_dep, cap_dep, displayinfo_dep, drm_dep, glm_dep, vulkan_dep, wlroots_dep, dep_wayland, wayland_server],
 	cpp_args: gamescope_cpp_args,
