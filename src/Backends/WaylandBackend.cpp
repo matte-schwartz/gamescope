@@ -216,7 +216,7 @@ namespace gamescope
 
         uint32_t GetScale() const;
 
-        void Present( std::optional<WaylandPlaneState> oState );
+        bool Present( std::optional<WaylandPlaneState> oState );
         void Present( const FrameInfo_t::Layer_t *pLayer );
 
         void CommitLibDecor( libdecor_configuration *pConfiguration );
@@ -1481,7 +1481,7 @@ namespace gamescope
         return m_uFractionalScale;
     }
 
-    void CWaylandPlane::Present( std::optional<WaylandPlaneState> oState )
+    bool CWaylandPlane::Present( std::optional<WaylandPlaneState> oState )
     {
         {
             std::unique_lock lock( m_PlaneStateLock );
@@ -1636,7 +1636,7 @@ namespace gamescope
             // The x/y here does nothing? Why? What is it for...
             // Use the subsurface set_position thing instead.
             if ( m_pFrame && m_bUnmappedAwaitingConfigure )
-                return;
+                return false;
 
             m_bHasAttachedBuffer = true;
 
@@ -1644,6 +1644,7 @@ namespace gamescope
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
             wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
             wl_surface_set_buffer_scale( m_pSurface, 1 );
+            return true;
         }
         else
         {
@@ -1658,6 +1659,7 @@ namespace gamescope
 
             wl_surface_attach( m_pSurface, nullptr, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
+            return false;
         }
     }
 
@@ -1706,9 +1708,7 @@ namespace gamescope
 
         if ( pBuffer )
         {
-            pWaylandFb->OnCompositorAcquire();
-
-            Present(
+            bool bAttached = Present(
                 ClipPlane( WaylandPlaneState
                 {
                     .pBuffer     = pBuffer,
@@ -1725,6 +1725,10 @@ namespace gamescope
                     .bOpaque     = pLayer->zpos == g_zposBase,
                     .uFractionalScale = GetScale(),
                 } ) );
+
+            // The host only releases what was attached, so only that may hold a reference.
+            if ( bAttached )
+                pWaylandFb->OnCompositorAcquire();
         }
         else
         {
