@@ -1195,15 +1195,15 @@ namespace gamescope
             uint32_t uButton = m_uHeldMouseButton;
             m_uHeldMouseButton = 0;
 
-            wlserver.display->EmitAndWait( [&]
+            wlserver.display->Emit( [uButton, uTime = ++m_uFakeTimestamp]
             {
                 if ( uButton == BTN_LEFT )
                 {
-                    wlserver_touchup( 0, ++m_uFakeTimestamp );
+                    wlserver_touchup( 0, uTime );
                     wlserver_touchframe();
                 }
                 else
-                    wlserver_mousebutton( uButton, false, ++m_uFakeTimestamp );
+                    wlserver_mousebutton( uButton, false, uTime );
             } );
         }
 
@@ -1369,7 +1369,7 @@ namespace gamescope
 
                                 vDelta *= float(cv_vr_trackpad_sensitivity);
 
-                                wlserver.display->EmitAndWait( [&] { wlserver_mousemotion(vDelta.x, vDelta.y, ++m_uFakeTimestamp); } );
+                                wlserver.display->Emit( [vDelta, uTime = ++m_uFakeTimestamp] { wlserver_mousemotion(vDelta.x, vDelta.y, uTime); } );
                             }
                         }
                         else
@@ -1471,11 +1471,12 @@ namespace gamescope
                                     uint64_t ulClickTime = ulNow - m_ulMouseDownTime;
                                     if (ulClickTime <= cv_vr_trackpad_click_time && flMaxAbsTotalDelta <= cv_vr_trackpad_click_max_delta)
                                     {
-                                        wlserver.display->EmitAndWait( [&] { wlserver_mousebutton(BTN_LEFT, true, ++m_uFakeTimestamp); } );
+                                        // Waits, as the hold below is timed from when the press is delivered.
+                                        wlserver.display->EmitAndWait( [uTime = ++m_uFakeTimestamp] { wlserver_mousebutton(BTN_LEFT, true, uTime); } );
 
                                         sleep_for_nanos(g_SteamCompMgrLimitedAppRefreshCycle + 1'000'000);
 
-                                        wlserver.display->EmitAndWait( [&] { wlserver_mousebutton(BTN_LEFT, false, ++m_uFakeTimestamp); } );
+                                        wlserver.display->Emit( [uTime = ++m_uFakeTimestamp] { wlserver_mousebutton(BTN_LEFT, false, uTime); } );
                                     }
                                     else
                                     {
@@ -1486,28 +1487,32 @@ namespace gamescope
                             else
                             {
                                 bool bDown = vrEvent.eventType == vr::VREvent_MouseButtonDown;
-                                wlserver.display->EmitAndWait( [&]
+                                uint32_t uButton = 0;
+                                if (vrEvent.data.mouse.button == vr::VRMouseButton_Left)
+                                    uButton = BTN_LEFT;
+                                else if (vrEvent.data.mouse.button == vr::VRMouseButton_Right)
+                                    uButton = BTN_RIGHT;
+                                else if (vrEvent.data.mouse.button == vr::VRMouseButton_Middle)
+                                    uButton = BTN_MIDDLE;
+
+                                if (uButton)
                                 {
-                                    if (vrEvent.data.mouse.button == vr::VRMouseButton_Left)
+                                    m_uHeldMouseButton = bDown ? uButton : 0;
+                                    wlserver.display->Emit( [uButton, bDown, flX, flY, uTime = ++m_uFakeTimestamp]
                                     {
-                                        m_uHeldMouseButton = bDown ? BTN_LEFT : 0;
+                                        if (uButton != BTN_LEFT)
+                                        {
+                                            wlserver_mousebutton(uButton, bDown, uTime);
+                                            return;
+                                        }
+
                                         if (bDown)
-                                            wlserver_touchdown(flX, flY, 0, ++m_uFakeTimestamp);
+                                            wlserver_touchdown(flX, flY, 0, uTime);
                                         else
-                                            wlserver_touchup(0, ++m_uFakeTimestamp);
+                                            wlserver_touchup(0, uTime);
                                         wlserver_touchframe();
-                                    }
-                                    else if (vrEvent.data.mouse.button == vr::VRMouseButton_Right)
-                                    {
-                                        m_uHeldMouseButton = bDown ? BTN_RIGHT : 0;
-                                        wlserver_mousebutton(BTN_RIGHT, bDown, ++m_uFakeTimestamp);
-                                    }
-                                    else if (vrEvent.data.mouse.button == vr::VRMouseButton_Middle)
-                                    {
-                                        m_uHeldMouseButton = bDown ? BTN_MIDDLE : 0;
-                                        wlserver_mousebutton(BTN_MIDDLE, bDown, ++m_uFakeTimestamp);
-                                    }
-                                } );
+                                    } );
+                                }
                             }
                         }
                     }
@@ -1520,7 +1525,7 @@ namespace gamescope
 
                         float flX = -vrEvent.data.scroll.xdelta * m_flScrollSpeed;
                         float flY = -vrEvent.data.scroll.ydelta * m_flScrollSpeed;
-                        wlserver.display->EmitAndWait( [&] { wlserver_mousewheel(flX, flY, ++m_uFakeTimestamp); } );
+                        wlserver.display->Emit( [flX, flY, uTime = ++m_uFakeTimestamp] { wlserver_mousewheel(flX, flY, uTime); } );
                         bDidScrollThisFrame = true;
                     }
                     break;
@@ -1550,9 +1555,9 @@ namespace gamescope
                 // Unless a scroll happened this frame. Then, skip the cursor move because it causes the scroll to be dropped.
                 bool bAlwaysMoveCursor = !bDidScrollThisFrame && (GetTouchClickMode() == TouchClickModes::Passthrough) && cv_vr_always_warp_cursor;
 
-                wlserver.display->EmitAndWait( [&]
+                wlserver.display->Emit( [flTouchMoveX, flTouchMoveY, bAlwaysMoveCursor, uTime = ++m_uFakeTimestamp]
                 {
-                    wlserver_touchmotion(flTouchMoveX, flTouchMoveY, 0, ++m_uFakeTimestamp, bAlwaysMoveCursor);
+                    wlserver_touchmotion(flTouchMoveX, flTouchMoveY, 0, uTime, bAlwaysMoveCursor);
                     wlserver_touchframe();
                 } );
             }

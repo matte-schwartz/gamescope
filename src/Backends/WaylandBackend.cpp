@@ -3048,7 +3048,7 @@ namespace gamescope
             }
         }
 
-        wlserver.display->EmitAndWait( [&] { wlserver_key( uKey, bPressed, ++m_uFakeTimestamp ); } );
+        wlserver.display->Emit( [uKey, bPressed, uFakeTime = ++m_uFakeTimestamp] { wlserver_key( uKey, bPressed, uFakeTime ); } );
     }
 
     void CWaylandInputThread::RunHotkey( uint32_t uKey )
@@ -3103,13 +3103,19 @@ namespace gamescope
     {
         m_uKeyModifiers = 0;
 
-        wlserver.display->EmitAndWait( [&]
+        std::vector<uint32_t> uKeys;
+        for ( uint32_t uKey : m_uScancodesHeld )
         {
-            for ( uint32_t uKey : m_uScancodesHeld )
-            {
-                if ( !m_uScancodesConsumed.contains( uKey ) )
-                    wlserver_key( uKey, false, ++m_uFakeTimestamp );
-            }
+            if ( !m_uScancodesConsumed.contains( uKey ) )
+                uKeys.push_back( uKey );
+        }
+        uint32_t uFakeTime = m_uFakeTimestamp + 1;
+        m_uFakeTimestamp += uKeys.size();
+
+        wlserver.display->Emit( [uKeys = std::move( uKeys ), uFakeTime]() mutable
+        {
+            for ( uint32_t uKey : uKeys )
+                wlserver_key( uKey, false, uFakeTime++ );
             wlserver_keyboard_release_modifiers();
         } );
 
@@ -3243,9 +3249,9 @@ namespace gamescope
         double flX = ( wl_fixed_to_double( fSurfaceX ) * uScale / 120.0 + oState->nDestX ) / g_nOutputWidth;
         double flY = ( wl_fixed_to_double( fSurfaceY ) * uScale / 120.0 + oState->nDestY ) / g_nOutputHeight;
 
-        wlserver.display->EmitAndWait( [&]
+        wlserver.display->Emit( [flX, flY, uFakeTime = ++m_uFakeTimestamp]
         {
-            wlserver_touchmotion( flX, flY, 0, ++m_uFakeTimestamp );
+            wlserver_touchmotion( flX, flY, 0, uFakeTime );
             wlserver_touchframe();
         } );
     }
@@ -3258,9 +3264,9 @@ namespace gamescope
         if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
             return;
 
-        wlserver.display->EmitAndWait( [&]
+        wlserver.display->Emit( [uButton, bPress = uState == WL_POINTER_BUTTON_STATE_PRESSED, uFakeTime = ++m_uFakeTimestamp]
         {
-            wlserver_mousebutton( uButton, uState == WL_POINTER_BUTTON_STATE_PRESSED, ++m_uFakeTimestamp );
+            wlserver_mousebutton( uButton, bPress, uFakeTime );
         } );
     }
     void CWaylandInputThread::Wayland_Pointer_Axis( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis, wl_fixed_t fValue )
@@ -3319,7 +3325,7 @@ namespace gamescope
         if ( flX == 0.0 && flY == 0.0 )
             return;
 
-        wlserver.display->EmitAndWait( [&] { wlserver_mousewheel( flX, flY, ++m_uFakeTimestamp ); } );
+        wlserver.display->Emit( [flX, flY, uFakeTime = ++m_uFakeTimestamp] { wlserver_mousewheel( flX, flY, uFakeTime ); } );
     }
 
     // Keyboard
@@ -3398,7 +3404,7 @@ namespace gamescope
         if ( !m_bKeyboardEntered )
             return;
 
-        wlserver.display->EmitAndWait( [&]
+        wlserver.display->Emit( [uModsDepressed, uModsLatched, uModsLocked, uGroup]
         {
             wlserver_keyboard_modifiers( uModsDepressed & 0xff, uModsLatched & 0xff, uModsLocked & 0xff, uGroup );
         } );
@@ -3415,9 +3421,9 @@ namespace gamescope
 		if ( !m_pBackend->m_bPointerLocked || ( !cv_wayland_mouse_relmotion_without_keyboard_focus && !m_bKeyboardEntered ) )
 			return;
 
-        wlserver.display->EmitAndWait( [&]
+        wlserver.display->Emit( [flDx = wl_fixed_to_double( fDxUnaccel ), flDy = wl_fixed_to_double( fDyUnaccel ), uFakeTime = ++m_uFakeTimestamp]
         {
-            wlserver_mousemotion( wl_fixed_to_double( fDxUnaccel ), wl_fixed_to_double( fDyUnaccel ), ++m_uFakeTimestamp );
+            wlserver_mousemotion( flDx, flDy, uFakeTime );
         } );
     }
 
@@ -3446,7 +3452,7 @@ namespace gamescope
         m_TouchPlaneStates[ nId ] = *oState;
         glm::dvec2 vecPos = TouchToOutput( *oState, fX, fY );
 
-        wlserver.display->EmitAndWait( [&] { wlserver_touchdown( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp ); } );
+        wlserver.display->Emit( [vecPos, nId, uFakeTime = ++m_uFakeTimestamp] { wlserver_touchdown( vecPos.x, vecPos.y, nId, uFakeTime ); } );
     }
     void CWaylandInputThread::Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId )
     {
@@ -3454,7 +3460,7 @@ namespace gamescope
         if ( !m_TouchPlaneStates.erase( nId ) )
             return;
 
-        wlserver.display->EmitAndWait( [&] { wlserver_touchup( nId, ++m_uFakeTimestamp ); } );
+        wlserver.display->Emit( [nId, uFakeTime = ++m_uFakeTimestamp] { wlserver_touchup( nId, uFakeTime ); } );
     }
     void CWaylandInputThread::Wayland_Touch_Motion( wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
     {
@@ -3464,18 +3470,24 @@ namespace gamescope
 
         glm::dvec2 vecPos = TouchToOutput( iter->second, fX, fY );
 
-        wlserver.display->EmitAndWait( [&] { wlserver_touchmotion( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp ); } );
+        wlserver.display->Emit( [vecPos, nId, uFakeTime = ++m_uFakeTimestamp] { wlserver_touchmotion( vecPos.x, vecPos.y, nId, uFakeTime ); } );
     }
     void CWaylandInputThread::Wayland_Touch_Frame( wl_touch *pTouch )
     {
-        wlserver.display->EmitAndWait( [&] { wlserver_touchframe(); } );
+        wlserver.display->Emit( [] { wlserver_touchframe(); } );
     }
     void CWaylandInputThread::Wayland_Touch_Cancel( wl_touch *pTouch )
     {
-        wlserver.display->EmitAndWait( [&]
+        std::vector<int32_t> nIds;
+        for ( auto &[ nId, state ] : m_TouchPlaneStates )
+            nIds.push_back( nId );
+        uint32_t uFakeTime = m_uFakeTimestamp + 1;
+        m_uFakeTimestamp += nIds.size();
+
+        wlserver.display->Emit( [nIds = std::move( nIds ), uFakeTime]() mutable
         {
-            for ( auto &[ nId, state ] : m_TouchPlaneStates )
-                wlserver_touchup( nId, ++m_uFakeTimestamp );
+            for ( int32_t nId : nIds )
+                wlserver_touchup( nId, uFakeTime++ );
             wlserver_touchframe();
         } );
 

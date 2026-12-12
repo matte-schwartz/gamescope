@@ -112,7 +112,7 @@ namespace gamescope
 
                     GetBackend()->NotifyPhysicalInput( InputType::Mouse );
 
-                    wlserver.display->EmitAndWait( [&] { wlserver_mousemotion( flDx, flDy, ++s_uSequence ); } );
+                    wlserver.display->Emit( [flDx, flDy, uTime = ++s_uSequence] { wlserver_mousemotion( flDx, flDy, uTime ); } );
                 }
                 break;
 
@@ -125,7 +125,7 @@ namespace gamescope
 
                     GetBackend()->NotifyPhysicalInput( InputType::Mouse );
 
-                    wlserver.display->EmitAndWait( [&] { wlserver_mousewarp( flX, flY, ++s_uSequence, true ); } );
+                    wlserver.display->Emit( [flX, flY, uTime = ++s_uSequence] { wlserver_mousewarp( flX, flY, uTime, true ); } );
                 }
                 break;
 
@@ -136,9 +136,9 @@ namespace gamescope
                     uint32_t uButton = libinput_event_pointer_get_button( pPointerEvent );
                     libinput_button_state eButtonState = libinput_event_pointer_get_button_state( pPointerEvent );
 
-                    wlserver.display->EmitAndWait( [&]
+                    wlserver.display->Emit( [uButton, bPress = eButtonState == LIBINPUT_BUTTON_STATE_PRESSED, uTime = ++s_uSequence]
                     {
-                        wlserver_mousebutton( uButton, eButtonState == LIBINPUT_BUTTON_STATE_PRESSED, ++s_uSequence );
+                        wlserver_mousebutton( uButton, bPress, uTime );
                     } );
                 }
                 break;
@@ -172,7 +172,7 @@ namespace gamescope
                     uint32_t uKey = libinput_event_keyboard_get_key( pKeyboardEvent );
                     libinput_key_state eState = libinput_event_keyboard_get_key_state( pKeyboardEvent );
 
-                    wlserver.display->EmitAndWait( [&] { wlserver_key( uKey, eState == LIBINPUT_KEY_STATE_PRESSED, ++    s_uSequence ); } );
+                    wlserver.display->Emit( [uKey, bPress = eState == LIBINPUT_KEY_STATE_PRESSED, uTime = ++s_uSequence] { wlserver_key( uKey, bPress, uTime ); } );
                 }
                 break;
 
@@ -190,7 +190,7 @@ namespace gamescope
 
             if ( flScrollX != 0.0 || flScrollY != 0.0 )
             {
-                wlserver.display->EmitAndWait( [&] { wlserver_mousewheel( flScrollX, flScrollY, ++s_uSequence ); } );
+                wlserver.display->Emit( [flScrollX, flScrollY, uTime = ++s_uSequence] { wlserver_mousewheel( flScrollX, flScrollY, uTime ); } );
             }
         }
     }

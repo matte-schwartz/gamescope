@@ -170,9 +170,9 @@ namespace gamescope
                 {
                     GetBackend()->NotifyPhysicalInput( InputType::Mouse );
 
-                    wlserver.display->EmitAndWait( [&]
+                    wlserver.display->Emit( [flDx = eis_event_pointer_get_dx( pEisEvent ), flDy = eis_event_pointer_get_dy( pEisEvent ), uTime = ++s_uSequence]
                     {
-                        wlserver_mousemotion( eis_event_pointer_get_dx( pEisEvent ), eis_event_pointer_get_dy( pEisEvent ), ++s_uSequence );
+                        wlserver_mousemotion( flDx, flDy, uTime );
                     } );
                 }
                 break;
@@ -181,27 +181,27 @@ namespace gamescope
                 {
                     GetBackend()->NotifyPhysicalInput( InputType::Mouse );
 
-                    wlserver.display->EmitAndWait( [&]
+                    wlserver.display->Emit( [flX = eis_event_pointer_get_absolute_x( pEisEvent ), flY = eis_event_pointer_get_absolute_y( pEisEvent ), uTime = ++s_uSequence]
                     {
-                        wlserver_mousewarp( eis_event_pointer_get_absolute_x( pEisEvent ), eis_event_pointer_get_absolute_y( pEisEvent ), ++s_uSequence, true );
+                        wlserver_mousewarp( flX, flY, uTime, true );
                     } );
                 }
                 break;
 
                 case EIS_EVENT_BUTTON_BUTTON:
                 {
-                    wlserver.display->EmitAndWait( [&]
+                    wlserver.display->Emit( [uButton = eis_event_button_get_button( pEisEvent ), bPress = eis_event_button_get_is_press( pEisEvent ), uTime = ++s_uSequence]
                     {
-                        wlserver_mousebutton( eis_event_button_get_button( pEisEvent ), eis_event_button_get_is_press( pEisEvent ), ++s_uSequence );
+                        wlserver_mousebutton( uButton, bPress, uTime );
                     } );
                 }
                 break;
 
                 case EIS_EVENT_SCROLL_DELTA:
                 {
-                    wlserver.display->EmitAndWait( [&]
+                    wlserver.display->Emit( [flDx = eis_event_scroll_get_dx( pEisEvent ), flDy = eis_event_scroll_get_dy( pEisEvent ), uTime = ++s_uSequence]
                     {
-                        wlserver_mousewheel( eis_event_scroll_get_dx( pEisEvent ), eis_event_scroll_get_dy( pEisEvent ), ++s_uSequence );
+                        wlserver_mousewheel( flDx, flDy, uTime );
                     } );
                 }
                 break;
@@ -215,9 +215,9 @@ namespace gamescope
 
                 case EIS_EVENT_KEYBOARD_KEY:
                 {
-                    wlserver.display->EmitAndWait( [&]
+                    wlserver.display->Emit( [uKey = eis_event_keyboard_get_key( pEisEvent ), bPress = eis_event_keyboard_get_key_is_press( pEisEvent ), uTime = ++s_uSequence]
                     {
-                        wlserver_key( eis_event_keyboard_get_key( pEisEvent ), eis_event_keyboard_get_key_is_press( pEisEvent ), ++s_uSequence );
+                        wlserver_key( uKey, bPress, uTime );
                     } );
                 }
                 break;
@@ -241,7 +241,7 @@ namespace gamescope
                     if ( flScrollX == 0.0 && flScrollY == 0.0 )
                         break;
 
-                    wlserver.display->EmitAndWait( [&] { wlserver_mousewheel( flScrollX, flScrollY, ++s_uSequence ); } );
+                    wlserver.display->Emit( [flScrollX, flScrollY, uTime = ++s_uSequence] { wlserver_mousewheel( flScrollX, flScrollY, uTime ); } );
                 }
                 break;
 
