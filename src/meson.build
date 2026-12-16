@@ -198,7 +198,7 @@ gamescope_version = configure_file(
   configuration : gamescope_version_conf
 )
 
-  executable(
+  gamescope_exe = executable(
     'gamescope',
     src, reshade_src, gamescope_version,
     include_directories : [reshade_include, sol2_include],

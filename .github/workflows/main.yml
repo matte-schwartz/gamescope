@@ -20,7 +20,7 @@ jobs:
             xorg-xwayland pipewire cmake \
             libavif libheif aom rav1e libdecor libxdamage \
             luajit \
-            catch2 gcovr
+            catch2 gcovr vulkan-swrast
       - uses: actions/checkout@v6
         with:
           submodules: true
@@ -42,10 +42,18 @@ jobs:
       - name: Run unit tests and collect coverage
         run: |
           export CC=gcc CXX=g++
+          mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
           meson setup build-coverage -Dinput_emulation=disabled --werror --auto-features=enabled -Db_coverage=true
           meson compile -C build-coverage
-          meson test -C build-coverage --suite gamescope -v
+          GAMESCOPE_TEST_REQUIRE_HEADLESS=1 meson test -C build-coverage --suite gamescope -v
           gcovr -r src -e src/reshade -e src/shaders --xml -o coverage.xml -s build-coverage
+      - name: Run tests with AddressSanitizer
+        run: |
+          export CC=gcc CXX=g++
+          mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+          meson setup build-asan/ -Dinput_emulation=disabled -Denable_openvr_support=false --werror --auto-features=enabled -Db_sanitize=address
+          ninja -C build-asan/
+          ASAN_OPTIONS=detect_leaks=0 GAMESCOPE_TEST_REQUIRE_HEADLESS=1 meson test -C build-asan/ --suite gamescope -v
       - name: Upload coverage report
         uses: actions/upload-artifact@v7
         with:

@@ -43,3 +43,10 @@ if get_option('enable_gamescope_wsi_layer')
 	test('present_timing', present_timing_layer_tests, args: ['[present_timing]'])
 	test('present_timing_layer', present_timing_layer_tests, args: ['[present_timing_layer]'])
 endif
+
+override_lifecycle_test = executable(
+	'override_lifecycle_test',
+	['test_override_lifecycle.c', protocols_client_src],
+	dependencies: [dep_x11, dep_wayland],
+)
+test('override_lifecycle', override_lifecycle_test, args: [gamescope_exe], depends: [gamescope_exe], timeout: 30)
