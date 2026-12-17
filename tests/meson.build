@@ -8,7 +8,7 @@ endforeach
 
 gamescope_tests = executable(
 	'gamescope_tests',
-	unittest_src + ['../src/color_helpers.cpp', '../src/edid.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_dmabuf.cpp', 'test_edid.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_scanout_transform.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp', 'test_lilypad_command_thread.cpp', 'test_lilypad_data_device.cpp', 'test_lilypad_delete_ptr.cpp', 'test_lilypad_display.cpp', 'test_lilypad_dmabuf.cpp', 'test_lilypad_fd.cpp', 'test_lilypad_layer_shell.cpp', 'test_lilypad_output.cpp', 'test_lilypad_pointer_constraints.cpp', 'test_lilypad_presentation.cpp', 'test_lilypad_rc.cpp', 'test_lilypad_region.cpp', 'test_lilypad_relative_pointer.cpp', 'test_lilypad_seat.cpp', 'test_lilypad_shm.cpp', 'test_lilypad_subsurface.cpp', 'test_lilypad_surface.cpp', 'test_lilypad_xdg_shell.cpp'] + swapchain_client_src + limiter_client_src + dmabuf_client_src + layer_shell_client_src + pointer_constraints_client_src + presentation_client_src + relative_pointer_client_src + xdg_shell_client_src + [swapchain_server_header],
+	unittest_src + ['../src/color_helpers.cpp', '../src/edid.cpp', '../src/xwayland_server.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_dmabuf.cpp', 'test_edid.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_scanout_transform.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp', 'test_xwayland_server.cpp', 'test_lilypad_command_thread.cpp', 'test_lilypad_data_device.cpp', 'test_lilypad_delete_ptr.cpp', 'test_lilypad_display.cpp', 'test_lilypad_dmabuf.cpp', 'test_lilypad_fd.cpp', 'test_lilypad_layer_shell.cpp', 'test_lilypad_output.cpp', 'test_lilypad_pointer_constraints.cpp', 'test_lilypad_presentation.cpp', 'test_lilypad_rc.cpp', 'test_lilypad_region.cpp', 'test_lilypad_relative_pointer.cpp', 'test_lilypad_seat.cpp', 'test_lilypad_shm.cpp', 'test_lilypad_subsurface.cpp', 'test_lilypad_surface.cpp', 'test_lilypad_xdg_shell.cpp'] + swapchain_client_src + limiter_client_src + dmabuf_client_src + layer_shell_client_src + pointer_constraints_client_src + presentation_client_src + relative_pointer_client_src + xdg_shell_client_src + [swapchain_server_header],
 	include_directories: [srcdir, sol2_include],
 	dependencies: [catch2_dep, luajit_dep, cap_dep, displayinfo_dep, drm_dep, glm_dep, vulkan_dep, wlroots_dep, dep_wayland, wayland_server, pixman_dep, lilypad_dep, xkbcommon],
 	cpp_args: gamescope_cpp_args,
@@ -16,6 +16,7 @@ gamescope_tests = executable(
 )
 
 reaper_test_helper = executable('reaper_test_helper', 'reaper_test_helper.cpp')
+xwayland_test_helper = executable('xwayland_test_helper', 'xwayland_test_helper.cpp', dependencies: [dep_wayland])
 
 test('convar', gamescope_tests, args: ['[convar]'])
 test('dmabuf', gamescope_tests, args: ['[dmabuf]'])
@@ -53,6 +54,7 @@ test('utils/process', gamescope_tests, args: ['[process]'], depends: [reaper_tes
 test('utils/string', gamescope_tests, args: ['[string]'])
 test('utils/vblank_schedule', gamescope_tests, args: ['[vblank_schedule]'])
 test('vrclient_detect', gamescope_tests, args: ['[vrclient_detect]'])
+test('xwayland_server', gamescope_tests, args: ['[xwayland_server]'], depends: [xwayland_test_helper])
 
 if get_option('enable_gamescope_wsi_layer')
 	present_timing_layer_tests = executable(
