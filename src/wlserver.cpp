@@ -41,10 +41,6 @@
 #include <Lilypad/Wayland/XDG/xdg_shell.h>
 #include <Lilypad/Wayland/WLR/wlr_layer_shell_v1.h>
 
-#include "wlr_begin.hpp"
-#include <wlr/backend/session.h>
-#include <wlr/util/log.h>
-#include "wlr_end.hpp"
 
 #include "gamescope-xwayland-protocol.h"
 #include "gamescope-pipewire-protocol.h"
@@ -57,6 +53,7 @@
 #include "keyboard_group.hpp"
 #if HAVE_DRM
 #include "libinput_session.hpp"
+#include "session.hpp"
 #endif
 #include "hdmi.h"
 #include "main.hpp"
@@ -479,10 +476,10 @@ static void wlserver_handle_key( uint32_t time_msec, uint32_t key, bool pressed 
 	xkb_keysym_t keysym = xkb_state_key_get_one_sym( pXkbState, keycode );
 
 #if HAVE_SESSION
-	if ( wlserver.wlr.session && pressed && keysym >= XKB_KEY_XF86Switch_VT_1 && keysym <= XKB_KEY_XF86Switch_VT_12 )
+	if ( wlserver.session && pressed && keysym >= XKB_KEY_XF86Switch_VT_1 && keysym <= XKB_KEY_XF86Switch_VT_12 )
 	{
 		unsigned vt = keysym - XKB_KEY_XF86Switch_VT_1 + 1;
-		wlr_session_change_vt( wlserver.wlr.session, vt );
+		wlserver.session->ChangeVt( vt );
 		return;
 	}
 #endif
@@ -612,7 +609,6 @@ static inline uint32_t TouchClickModeToLinuxButton( gamescope::TouchClickMode eT
 std::atomic<bool> g_bPendingTouchMovement = { false };
 
 #if HAVE_DRM
-static std::unordered_map<int, struct wlr_device *> s_LibinputDevices;
 static std::unordered_map<libinput_device *, gamescope::IBackendConnector *> s_TouchConnectors;
 
 static gamescope::IBackendConnector *wlserver_touch_get_connector( struct libinput_device *lidev )
@@ -1958,47 +1954,29 @@ void wlserver_refresh_cycle( lilypad::WlSurface *surface, uint64_t refresh_cycle
 #if HAVE_SESSION
 bool wlsession_active()
 {
-	return wlserver.wlr.session->active;
+	return wlserver.session && wlserver.session->IsActive();
 }
 
-static void handle_session_active( struct wl_listener *listener, void *data )
+static void handle_session_active( bool active )
 {
 	// Releases delivered while another VT owns input never reach us.
-	if ( !wlserver.wlr.session->active )
+	if ( !active )
 		wlserver.mapPressedHotkeyKeys.clear();
 
 #if HAVE_DRM
 	if ( wlserver.libinput_session )
 	{
-		if ( wlserver.wlr.session->active )
+		if ( active )
 			wlserver.libinput_session->Resume();
 		else
 			wlserver.libinput_session->Suspend();
 	}
 #endif
 
-	GetBackend()->DirtyState( wlserver.wlr.session->active, wlserver.wlr.session->active );
-	wl_log.infof( "Session %s", wlserver.wlr.session->active ? "resumed" : "paused" );
+	GetBackend()->DirtyState( active, active );
+	wl_log.infof( "Session %s", active ? "resumed" : "paused" );
 }
 #endif
-
-static void handle_wlr_log(enum wlr_log_importance importance, const char *fmt, va_list args)
-{
-	enum LogPriority prio;
-	switch (importance) {
-	case WLR_ERROR:
-		prio = LOG_ERROR;
-		break;
-	case WLR_INFO:
-		prio = LOG_INFO;
-		break;
-	default:
-		prio = LOG_DEBUG;
-		break;
-	}
-
-	wl_log.vlogf(prio, fmt, args);
-}
 
 void wlserver_set_output_info( const wlserver_output_info *info )
 {
@@ -2086,15 +2064,14 @@ static bool wlsession_create( void ) {
 	if ( !GetBackend()->IsSessionBased() )
 		return true;
 
-	wlserver.wlr.session = wlr_session_create( wlserver.event_loop );
-	if ( wlserver.wlr.session == nullptr )
+	wlserver.session = CSession::Create( wlserver.event_loop );
+	if ( !wlserver.session )
 	{
 		wl_log.errorf( "Failed to create session" );
 		return false;
 	}
 
-	wlserver.session_active.notify = handle_session_active;
-	wl_signal_add( &wlserver.wlr.session->events.active, &wlserver.session_active );
+	wlserver.session->SetActiveCallback( handle_session_active );
 #endif
 
 	return true;
@@ -2104,8 +2081,6 @@ bool wlsession_init( void ) {
 	static bool s_bInitted = false;
 	if ( s_bInitted )
 		return true;
-
-	wlr_log_init(WLR_DEBUG, handle_wlr_log);
 
 	wlserver.wayland_display = new lilypad::WaylandDisplay;
 	wlserver.display = wlserver.wayland_display->GetWlDisplay();
@@ -2118,7 +2093,7 @@ bool wlsession_init( void ) {
 
 #if HAVE_SESSION
 
-static void kms_device_handle_change( struct wl_listener *listener, void *data )
+static void kms_device_handle_change()
 {
 	GetBackend()->DirtyState();
 	wl_log.infof( "Got change event for KMS device" );
@@ -2129,29 +2104,23 @@ static void kms_device_handle_change( struct wl_listener *listener, void *data )
 static int wlsession_open_kms_device( const char *device_name ) {
 	if ( device_name != nullptr )
 	{
-		wlserver.wlr.device = wlr_session_open_file( wlserver.wlr.session, device_name );
-		if ( wlserver.wlr.device == nullptr )
+		wlserver.kms_device = wlserver.session->OpenDevice( device_name );
+		if ( !wlserver.kms_device )
 			return -1;
 	}
 	else
 	{
-		ssize_t n = wlr_session_find_gpus( wlserver.wlr.session, 1, &wlserver.wlr.device );
-		if ( n < 0 )
-		{
-			wl_log.errorf( "Failed to list GPUs" );
-			return -1;
-		}
-		if ( n == 0 )
+		wlserver.kms_device = wlserver.session->FindPrimaryGpu();
+		if ( !wlserver.kms_device )
 		{
 			wl_log.errorf( "No GPU detected" );
 			return -1;
 		}
 	}
 
-	wlserver.wlr.device_change_listener.notify = kms_device_handle_change;
-	wl_signal_add( &wlserver.wlr.device->events.change, &wlserver.wlr.device_change_listener );
+	wlserver.kms_device->on_change = kms_device_handle_change;
 
-	return wlserver.wlr.device->fd;
+	return wlserver.kms_device->fd;
 }
 
 int wlsession_open_kms( const char *device_name ) {
@@ -2164,12 +2133,13 @@ void wlsession_close_kms()
 {
 	wlserver_emit_and_wait( []
 	{
-		if ( wlserver.wlr.device )
+		if ( wlserver.kms_device )
 		{
-			wl_list_remove( &wlserver.wlr.device_change_listener.link );
+			wlserver.kms_device->on_change = nullptr;
+			if ( wlserver.session )
+				wlserver.session->CloseDevice( wlserver.kms_device );
+			wlserver.kms_device = nullptr;
 		}
-		wlr_session_close_file( wlserver.wlr.session, wlserver.wlr.device );
-		wlserver.wlr.device = nullptr;
 	} );
 }
 
@@ -3092,11 +3062,11 @@ static bool wlserver_create( void ) {
 #if HAVE_DRM
 		wlserver.libinput_session = CLibinputSession::Create(
 			wlserver.event_loop,
-			wlserver.wlr.session->seat,
+			wlserver.session ? wlserver.session->GetSeatName() : "seat0",
 			LibinputSessionCallbacks{
 				.open_restricted = []( const char *path, int flags ) -> int
 				{
-					struct wlr_device *dev = wlr_session_open_file( wlserver.wlr.session, path );
+					SessionDevice *dev = wlserver.session ? wlserver.session->OpenDevice( path ) : nullptr;
 					if ( !dev )
 						return -EACCES;
 					if ( flags & O_NONBLOCK )
@@ -3105,18 +3075,12 @@ static bool wlserver_create( void ) {
 						if ( fd_flags >= 0 && !( fd_flags & O_NONBLOCK ) )
 							fcntl( dev->fd, F_SETFL, fd_flags | O_NONBLOCK );
 					}
-					s_LibinputDevices[ dev->fd ] = dev;
 					return dev->fd;
 				},
 				.close_restricted = []( int fd )
 				{
-					auto it = s_LibinputDevices.find( fd );
-					if ( it != s_LibinputDevices.end() )
-					{
-						struct wlr_device *dev = it->second;
-						s_LibinputDevices.erase( it );
-						wlr_session_close_file( wlserver.wlr.session, dev );
-					}
+					if ( wlserver.session )
+						wlserver.session->CloseDeviceByFd( fd );
 				},
 				.on_device_added = []( libinput_device *dev )
 				{
@@ -3296,12 +3260,19 @@ void wlserver_run(void)
 #if HAVE_DRM
 		wlserver.libinput_session.reset();
 		s_TouchConnectors.clear();
-		s_LibinputDevices.clear();
 #endif
 
 #if HAVE_SESSION
-		if ( wlserver.wlr.session )
-			wl_list_remove( &wlserver.session_active.link );
+		if ( wlserver.session )
+			wlserver.session->SetActiveCallback( nullptr );
+		if ( wlserver.kms_device )
+		{
+			wlserver.kms_device->on_change = nullptr;
+			if ( wlserver.session )
+				wlserver.session->CloseDevice( wlserver.kms_device );
+			wlserver.kms_device = nullptr;
+		}
+		wlserver.session.reset();
 #endif
 
 		if ( wlserver.display )
