@@ -42,16 +42,7 @@
 #include <X11/extensions/XTest.h>
 
 #include "wlr_begin.hpp"
-#include <wlr/backend.h>
-#if HAVE_DRM
-#include <wlr/backend/libinput.h>
-#endif
-#include <wlr/backend/multi.h>
-#include <wlr/interfaces/wlr_keyboard.h>
-#include <wlr/types/wlr_keyboard.h>
-#include <wlr/types/wlr_keyboard_group.h>
-#include <wlr/types/wlr_pointer.h>
-#include <wlr/types/wlr_touch.h>
+#include <wlr/backend/session.h>
 #include <wlr/util/log.h>
 #include "wlr_end.hpp"
 
@@ -63,6 +54,10 @@
 
 #include "wlserver.hpp"
 #include "xwayland_server.hpp"
+#include "keyboard_group.hpp"
+#if HAVE_DRM
+#include "libinput_session.hpp"
+#endif
 #include "hdmi.h"
 #include "main.hpp"
 #include "steamcompmgr.hpp"
@@ -371,14 +366,13 @@ static void bump_input_counter()
 	nudge_steamcompmgr();
 }
 
-static void wlserver_handle_modifiers(struct wl_listener *listener, void *data)
+static void wlserver_handle_modifiers( const KeyboardModifiersState &state )
 {
-	struct wlr_keyboard *keyboard = &wlserver.keyboard_group->keyboard;
 	lilypad::KeyboardModifiers mods = {
-		.depressed = keyboard->modifiers.depressed,
-		.latched = keyboard->modifiers.latched,
-		.locked = keyboard->modifiers.locked,
-		.group = keyboard->modifiers.group,
+		.depressed = state.depressed,
+		.latched = state.latched,
+		.locked = state.locked,
+		.group = state.group,
 	};
 
 	wlserver.group_keyboard->SetModifiers( mods );
@@ -388,18 +382,20 @@ static void wlserver_handle_modifiers(struct wl_listener *listener, void *data)
 	bump_input_counter();
 }
 
-static void wlserver_handle_key(struct wl_listener *listener, void *data)
+static void wlserver_handle_key( uint32_t time_msec, uint32_t key, bool pressed )
 {
-	struct wlr_keyboard *keyboard = &wlserver.keyboard_group->keyboard;
-	struct wlr_keyboard_key_event *event = (struct wlr_keyboard_key_event *) data;
+	xkb_state *pXkbState = wlserver.keyboard_group ? wlserver.keyboard_group->GetXkbState() : nullptr;
+	if ( !pXkbState )
+		return;
 
-	xkb_keycode_t keycode = event->keycode + 8;
-	xkb_keysym_t keysym = xkb_state_key_get_one_sym(keyboard->xkb_state, keycode);
+	xkb_keycode_t keycode = key + 8;
+	xkb_keysym_t keysym = xkb_state_key_get_one_sym( pXkbState, keycode );
 
 #if HAVE_SESSION
-	if (wlserver.wlr.session && event->state == WL_KEYBOARD_KEY_STATE_PRESSED && keysym >= XKB_KEY_XF86Switch_VT_1 && keysym <= XKB_KEY_XF86Switch_VT_12) {
+	if ( wlserver.wlr.session && pressed && keysym >= XKB_KEY_XF86Switch_VT_1 && keysym <= XKB_KEY_XF86Switch_VT_12 )
+	{
 		unsigned vt = keysym - XKB_KEY_XF86Switch_VT_1 + 1;
-		wlr_session_change_vt(wlserver.wlr.session, vt);
+		wlr_session_change_vt( wlserver.wlr.session, vt );
 		return;
 	}
 #endif
@@ -411,7 +407,7 @@ static void wlserver_handle_key(struct wl_listener *listener, void *data)
 		keysym == XKB_KEY_XF86AudioLowerVolume ||
 		keysym == XKB_KEY_XF86AudioRaiseVolume ||
 		keysym == XKB_KEY_XF86PowerOff;
-	if ( ( event->state == WL_KEYBOARD_KEY_STATE_PRESSED || event->state == WL_KEYBOARD_KEY_STATE_RELEASED ) && forbidden_key )
+	if ( forbidden_key )
 	{
 		// Always send volume+/- to root server only, to avoid it reaching the game.
 		lilypad::WlSurface *old_kb_surf = wlserver.kb_focus_surface;
@@ -420,20 +416,20 @@ static void wlserver_handle_key(struct wl_listener *listener, void *data)
 		{
 			// This key skips hotkey processing, so drop any press we
 			// recorded for it or the stale sym would wedge every binding.
-			wlserver.mapPressedHotkeyKeys.erase( { wlserver.keyboard_group, keycode } );
+			wlserver.mapPressedHotkeyKeys.erase( { wlserver.keyboard_group.get(), keycode } );
 
 			wlserver_keyboardfocus( new_kb_surf, false );
 			wlserver.seat->SetKeyboard( wlserver.group_keyboard );
-			wlserver.seat->KeyboardKey( event->time_msec, event->keycode, event->state == WL_KEYBOARD_KEY_STATE_PRESSED );
+			wlserver.seat->KeyboardKey( time_msec, key, pressed );
 			wlserver_keyboardfocus( old_kb_surf, false );
 			return;
 		}
 	}
-	
-	if ( !wlserver_process_hotkeys( wlserver.keyboard_group, keyboard->xkb_state, event->keycode, event->state == WL_KEYBOARD_KEY_STATE_PRESSED ) )
+
+	if ( !wlserver_process_hotkeys( wlserver.keyboard_group.get(), pXkbState, key, pressed ) )
 	{
 		wlserver.seat->SetKeyboard( wlserver.group_keyboard );
-		wlserver.seat->KeyboardKey( event->time_msec, event->keycode, event->state == WL_KEYBOARD_KEY_STATE_PRESSED );
+		wlserver.seat->KeyboardKey( time_msec, key, pressed );
 	}
 
 	bump_input_counter();
@@ -447,14 +443,14 @@ static void wlserver_perform_rel_pointer_motion(double unaccel_dx, double unacce
 		wlserver.relative_pointer_manager->SendRelativeMotion( wlserver.seat, 0, unaccel_dx, unaccel_dy, unaccel_dx, unaccel_dy );
 }
 
-static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *data)
+#if HAVE_DRM
+static void wlserver_handle_pointer_motion( uint32_t time_msec, double unaccel_dx, double unaccel_dy )
 {
-	struct wlr_pointer_motion_event *event = (struct wlr_pointer_motion_event *) data;
-
 	wlserver.physical_cursor_move = true;
 
-	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec);
+	wlserver_mousemotion( unaccel_dx, unaccel_dy, time_msec );
 }
+#endif
 
 void wlserver_open_steam_menu( bool qam )
 {
@@ -474,36 +470,35 @@ void wlserver_open_steam_menu( bool qam )
 static void wlserver_drag_anchor_release();
 static void wlserver_drag_anchor_forget( lilypad::WlSurface *surface );
 
-static void wlserver_handle_pointer_button(struct wl_listener *listener, void *data)
+#if HAVE_DRM
+static void wlserver_handle_pointer_button( uint32_t time_msec, uint32_t button, bool pressed )
 {
-	struct wlr_pointer_button_event *event = (struct wlr_pointer_button_event *) data;
-
-	if ( event->state == WL_POINTER_BUTTON_STATE_PRESSED )
+	if ( pressed )
 		wlserver_note_press( wlserver.seat->GetPointerFocus() );
-	wlserver.seat->PointerButton( event->time_msec, event->button, event->state == WL_POINTER_BUTTON_STATE_PRESSED );
+	wlserver.seat->PointerButton( time_msec, button, pressed );
 	wlserver_drag_anchor_release();
-	if ( event->state == WL_POINTER_BUTTON_STATE_RELEASED )
+	if ( !pressed )
 		wlserver_refresh_pointer_target();
 }
 
-static void wlserver_handle_pointer_axis(struct wl_listener *listener, void *data)
+static void wlserver_handle_pointer_axis(
+	uint32_t time_msec,
+	wl_pointer_axis orientation,
+	double delta,
+	int32_t delta_discrete,
+	wl_pointer_axis_source source,
+	wl_pointer_axis_relative_direction direction )
 {
-	struct wlr_pointer_axis_event *event = (struct wlr_pointer_axis_event *) data;
-
-	wlserver.seat->PointerAxis( event->time_msec,
-		static_cast<wl_pointer_axis>( event->orientation ),
-		event->delta,
-		event->delta_discrete,
-		static_cast<wl_pointer_axis_source>( event->source ),
-		static_cast<wl_pointer_axis_relative_direction>( event->relative_direction ) );
+	wlserver.seat->PointerAxis( time_msec, orientation, delta, delta_discrete, source, direction );
 }
 
-static void wlserver_handle_pointer_frame(struct wl_listener *listener, void *data)
+static void wlserver_handle_pointer_frame()
 {
 	wlserver.seat->PointerFrame();
 
 	bump_input_counter();
 }
+#endif
 
 static inline uint32_t TouchClickModeToLinuxButton( gamescope::TouchClickMode eTouchClickMode )
 {
@@ -524,190 +519,59 @@ static inline uint32_t TouchClickModeToLinuxButton( gamescope::TouchClickMode eT
 
 std::atomic<bool> g_bPendingTouchMovement = { false };
 
-static void wlserver_touch_associate_connector(struct wlserver_touch *touch)
+#if HAVE_DRM
+static std::unordered_map<int, struct wlr_device *> s_LibinputDevices;
+static std::unordered_map<libinput_device *, gamescope::IBackendConnector *> s_TouchConnectors;
+
+static gamescope::IBackendConnector *wlserver_touch_get_connector( struct libinput_device *lidev )
 {
-	if (touch->connector != nullptr) return;
+	if ( !lidev )
+		return nullptr;
+
+	auto it = s_TouchConnectors.find( lidev );
+	if ( it != s_TouchConnectors.end() )
+		return it->second;
 
 	// Heuristic to associate a monitor to a touch input device:
 	//  - if a touchscreen's bus is I²C or SPI, it can very likely be associated to an internal monitor.
 	//  - if its bus is USB, it can be associated to an external monitor.
 	// This isn't perfect, but we can't rely on the physical sizes reported by both devices,
 	// because it's not uncommon for touchscreens to report wildly incorrect sizes.
-	gamescope::IBackendConnector* connector = nullptr;
-	struct libinput_device *lidev = wlr_libinput_get_device_handle(&touch->wlr->base);
-	struct udev_device *dev = libinput_device_get_udev_device(lidev);
+	gamescope::IBackendConnector *connector = nullptr;
+	struct udev_device *dev = libinput_device_get_udev_device( lidev );
 	auto *parent = dev;
-	while (parent) {
-		const char *subsystem = udev_device_get_subsystem(parent);
-		if (subsystem) {
-			if (strcmp( subsystem, "i2c" ) == 0 || strcmp( subsystem, "spi" ) == 0) {
-				connector = GetBackend()->GetConnector(gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL);
-				break;
-			} else if (strcmp( subsystem, "usb" ) == 0) {
-				connector = GetBackend()->GetConnector(gamescope::GAMESCOPE_SCREEN_TYPE_EXTERNAL);
-				break;
-			}
-		}
-		parent = udev_device_get_parent(parent);
-	}
-	udev_device_unref(dev);
-	if (connector != nullptr) {
-		touch->connector = connector;
-		wl_log.infof("associating connector %s (%s %s) with touch input device %s",
-			connector->GetName(), connector->GetMake(), connector->GetModel(),
-			libinput_device_get_name(lidev));
-	}
-}
-
-static void wlserver_handle_touch_down(struct wl_listener *listener, void *data)
-{
-	struct wlserver_touch *touch = wl_container_of( listener, touch, down );
-	struct wlr_touch_down_event *event = (struct wlr_touch_down_event *) data;
-
-	wlserver_touch_associate_connector( touch );
-	wlserver_touchdown( event->x, event->y, event->touch_id, event->time_msec, touch->connector );
-}
-
-static void wlserver_handle_touch_up(struct wl_listener *listener, void *data)
-{
-	struct wlserver_touch *touch = wl_container_of( listener, touch, up );
-	struct wlr_touch_up_event *event = (struct wlr_touch_up_event *) data;
-
-	wlserver_touchup( event->touch_id, event->time_msec );
-}
-
-static void wlserver_handle_touch_motion(struct wl_listener *listener, void *data)
-{
-	struct wlserver_touch *touch = wl_container_of( listener, touch, motion );
-	struct wlr_touch_motion_event *event = (struct wlr_touch_motion_event *) data;
-
-	wlserver_touch_associate_connector( touch );
-	wlserver_touchmotion( event->x, event->y, event->touch_id, event->time_msec, false, touch->connector );
-}
-
-static void wlserver_handle_touch_frame(struct wl_listener *listener, void *data)
-{
-	wlserver_touchframe();
-}
-
-struct wlserver_keyboard {
-	struct wlr_keyboard *wlr;
-
-	struct wl_listener destroy;
-};
-
-// The keyboards in wlserver.keyboard_group, kept so a layout change can reach them.
-// wlroots keeps keyboard_group_device private, so we cannot iterate group->devices.
-static std::vector<struct wlserver_keyboard *> s_Keyboards;
-
-static void wlserver_handle_keyboard_destroy(struct wl_listener *listener, void *data)
-{
-	struct wlserver_keyboard *keyboard = wl_container_of( listener, keyboard, destroy );
-
-	std::erase( s_Keyboards, keyboard );
-	wl_list_remove( &keyboard->destroy.link );
-	free( keyboard );
-}
-
-static void wlserver_handle_pointer_destroy(struct wl_listener *listener, void *data)
-{
-	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, destroy );
-
-	wl_list_remove( &pointer->motion.link );
-	wl_list_remove( &pointer->button.link );
-	wl_list_remove( &pointer->axis.link );
-	wl_list_remove( &pointer->frame.link );
-	wl_list_remove( &pointer->destroy.link );
-	free( pointer );
-}
-
-static void wlserver_handle_touch_destroy(struct wl_listener *listener, void *data)
-{
-	struct wlserver_touch *touch = wl_container_of( listener, touch, destroy );
-
-	wl_list_remove( &touch->down.link );
-	wl_list_remove( &touch->up.link );
-	wl_list_remove( &touch->motion.link );
-	wl_list_remove( &touch->frame.link );
-	wl_list_remove( &touch->destroy.link );
-	free( touch );
-}
-
-static void wlserver_new_input(struct wl_listener *listener, void *data)
-{
-	struct wlr_input_device *device = (struct wlr_input_device *) data;
-
-	switch ( device->type )
+	while ( parent )
 	{
-		case WLR_INPUT_DEVICE_KEYBOARD:
+		const char *subsystem = udev_device_get_subsystem( parent );
+		if ( subsystem )
 		{
-			struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device);
-			wlr_keyboard_set_keymap(keyboard, wlserver.keyboard_group->keyboard.keymap);
-			if (!wlr_keyboard_group_add_keyboard(wlserver.keyboard_group, keyboard)) {
-				wl_log.errorf("failed to add physical keyboard %s", device->name);
+			if ( strcmp( subsystem, "i2c" ) == 0 || strcmp( subsystem, "spi" ) == 0 )
+			{
+				connector = GetBackend()->GetConnector( gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL );
 				break;
 			}
-
-			struct wlserver_keyboard *pKeyboard = (struct wlserver_keyboard *) calloc( 1, sizeof( struct wlserver_keyboard ) );
-			pKeyboard->wlr = keyboard;
-			pKeyboard->destroy.notify = wlserver_handle_keyboard_destroy;
-			wl_signal_add( &device->events.destroy, &pKeyboard->destroy );
-			s_Keyboards.push_back( pKeyboard );
-			// Sync the state of the modifiers and the state of the LEDs
-			struct wlr_keyboard_modifiers mods = wlserver.keyboard_group->keyboard.modifiers;
-			if (mods.depressed != keyboard->modifiers.depressed ||
-				mods.latched != keyboard->modifiers.latched ||
-				mods.locked != keyboard->modifiers.locked ||
-				mods.group != keyboard->modifiers.group) {
-				wlr_keyboard_notify_modifiers(keyboard,
-					mods.depressed, mods.latched, mods.locked, mods.group);
+			else if ( strcmp( subsystem, "usb" ) == 0 )
+			{
+				connector = GetBackend()->GetConnector( gamescope::GAMESCOPE_SCREEN_TYPE_EXTERNAL );
+				break;
 			}
 		}
-		break;
-		case WLR_INPUT_DEVICE_POINTER:
-		{
-			struct wlserver_pointer *pointer = (struct wlserver_pointer *) calloc( 1, sizeof( struct wlserver_pointer ) );
-
-			pointer->wlr = wlr_pointer_from_input_device( device );
-
-			pointer->motion.notify = wlserver_handle_pointer_motion;
-			wl_signal_add( &pointer->wlr->events.motion, &pointer->motion );
-			pointer->button.notify = wlserver_handle_pointer_button;
-			wl_signal_add( &pointer->wlr->events.button, &pointer->button );
-			pointer->axis.notify = wlserver_handle_pointer_axis;
-			wl_signal_add( &pointer->wlr->events.axis, &pointer->axis);
-			pointer->frame.notify = wlserver_handle_pointer_frame;
-			wl_signal_add( &pointer->wlr->events.frame, &pointer->frame);
-			pointer->destroy.notify = wlserver_handle_pointer_destroy;
-			wl_signal_add( &device->events.destroy, &pointer->destroy);
-		}
-		break;
-		case WLR_INPUT_DEVICE_TOUCH:
-		{
-			struct wlserver_touch *touch = (struct wlserver_touch *) calloc( 1, sizeof( struct wlserver_touch ) );
-
-			touch->wlr = wlr_touch_from_input_device( device );
-
-			touch->down.notify = wlserver_handle_touch_down;
-			wl_signal_add( &touch->wlr->events.down, &touch->down );
-			touch->up.notify = wlserver_handle_touch_up;
-			wl_signal_add( &touch->wlr->events.up, &touch->up );
-			touch->motion.notify = wlserver_handle_touch_motion;
-			wl_signal_add( &touch->wlr->events.motion, &touch->motion );
-			touch->frame.notify = wlserver_handle_touch_frame;
-			wl_signal_add( &touch->wlr->events.frame, &touch->frame );
-			touch->destroy.notify = wlserver_handle_touch_destroy;
-			wl_signal_add( &device->events.destroy, &touch->destroy);
-
-			wlserver_touch_associate_connector( touch );
-		}
-		break;
-		default:
-			break;
+		parent = udev_device_get_parent( parent );
 	}
-}
+	if ( dev )
+		udev_device_unref( dev );
 
-static struct wl_listener new_input_listener = { .notify = wlserver_new_input };
+	if ( connector != nullptr )
+	{
+		s_TouchConnectors[ lidev ] = connector;
+		wl_log.infof( "associating connector %s (%s %s) with touch input device %s",
+			connector->GetName(), connector->GetMake(), connector->GetModel(),
+			libinput_device_get_name( lidev ) );
+	}
+
+	return connector;
+}
+#endif
 
 wlserver_wl_surface_info *get_wl_surface_info( lilypad::WlSurface *surf )
 {
@@ -2003,6 +1867,16 @@ static void handle_session_active( struct wl_listener *listener, void *data )
 	if ( !wlserver.wlr.session->active )
 		wlserver.mapPressedHotkeyKeys.clear();
 
+#if HAVE_DRM
+	if ( wlserver.libinput_session )
+	{
+		if ( wlserver.wlr.session->active )
+			wlserver.libinput_session->Resume();
+		else
+			wlserver.libinput_session->Suspend();
+	}
+#endif
+
 	GetBackend()->DirtyState( wlserver.wlr.session->active, wlserver.wlr.session->active );
 	wl_log.infof( "Session %s", wlserver.wlr.session->active ? "resumed" : "paused" );
 }
@@ -2431,16 +2305,6 @@ static gamescope::ConVar<std::string> cv_xkb_layout( "xkb_layout", "",
 	"XKB layout[:variant] used for physical keyboards, eg. \"es\" or \"fr:bepo\". Empty follows XKB_DEFAULT_LAYOUT and XKB_DEFAULT_VARIANT.",
 	[]( gamescope::ConVar<std::string> & ) { wlserver_update_keymap(); } );
 
-static void wlserver_set_keyboard_keymap( struct wlr_keyboard *pKeyboard, struct xkb_keymap *pKeymap )
-{
-	if ( wlr_keyboard_keymaps_match( pKeyboard->keymap, pKeymap ) )
-		return;
-
-	// A keymap that fails to apply is left alone, wlroots keeps the old one.
-	if ( !wlr_keyboard_set_keymap( pKeyboard, pKeymap ) )
-		wl_log.errorf( "Failed to set the keymap on keyboard %s", pKeyboard->base.name ? pKeyboard->base.name : "(unnamed)" );
-}
-
 static void wlserver_update_keymap()
 {
 	// The layout can be set from the environment before the keyboard group exists.
@@ -2474,12 +2338,7 @@ static void wlserver_update_keymap()
 
 	if ( keymap )
 	{
-		// A keyboard left on the old keymap keeps feeding its own modifier masks into
-		// the group, so AltGr would still arrive as the layout it joined with. Each one
-		// is checked on its own, so a keyboard we failed to update is retried next time.
-		wlserver_set_keyboard_keymap( &wlserver.keyboard_group->keyboard, keymap );
-		for ( struct wlserver_keyboard *pKeyboard : s_Keyboards )
-			wlserver_set_keyboard_keymap( pKeyboard->wlr, keymap );
+		wlserver.keyboard_group->SetKeymap( keymap );
 		if ( wlserver.group_keyboard )
 			wlserver.group_keyboard->SetKeymap( keymap );
 		if ( wlserver.virtual_keyboard )
@@ -2953,23 +2812,7 @@ static lilypad::IPointerConstraintsV1Observer *wlserver_pointer_constraints_obse
 static bool wlserver_create( void ) {
 	wl_list_init(&pending_surfaces);
 
-	wlserver.wlr.multi_backend = wlr_multi_backend_create( wlserver.event_loop );
-
-	assert( wlserver.event_loop && wlserver.wlr.multi_backend );
-
-	wl_signal_add( &wlserver.wlr.multi_backend->events.new_input, &new_input_listener );
-
-	if ( GetBackend()->IsSessionBased() )
-	{
-#if HAVE_DRM
-		wlserver.wlr.libinput_backend = wlr_libinput_backend_create( wlserver.wlr.session );
-		if ( wlserver.wlr.libinput_backend == NULL)
-		{
-			return false;
-		}
-		wlr_multi_backend_add( wlserver.wlr.multi_backend, wlserver.wlr.libinput_backend );
-#endif
-	}
+	assert( wlserver.event_loop );
 
 	wlserver.virtual_keyboard = new lilypad::SeatKeyboard();
 	wlserver.group_keyboard = new lilypad::SeatKeyboard();
@@ -2977,14 +2820,18 @@ static bool wlserver_create( void ) {
 
 	// Create a keyboard group to keep all externally connected keyboards
 	// in sync (one single layout and a shared state)
-	wlserver.keyboard_group = wlr_keyboard_group_create();
-	struct wlr_keyboard *keyboard = &wlserver.keyboard_group->keyboard;
-	wlr_keyboard_set_repeat_info(keyboard, 25, 600);
+	wlserver.keyboard_group = std::make_unique<CKeyboardGroup>( KeyboardGroupCallbacks{
+		.on_key = wlserver_handle_key,
+		.on_modifiers = wlserver_handle_modifiers,
+		.on_leds_changed = []( uint32_t led_mask )
+		{
+#if HAVE_DRM
+			if ( wlserver.libinput_session )
+				wlserver.libinput_session->UpdateKeyboardLeds( led_mask );
+#endif
+		},
+	} );
 	wlserver_update_keymap();
-	wlserver.keyboard_group_modifiers.notify = wlserver_handle_modifiers;
-	wl_signal_add(&keyboard->events.modifiers, &wlserver.keyboard_group_modifiers);
-	wlserver.keyboard_group_key.notify = wlserver_handle_key;
-	wl_signal_add(&keyboard->events.key, &wlserver.keyboard_group_key);
 
 	wlserver.wayland_display->LinkShmFormatProvider( vulkan_get_shm_format_provider() );
 	const dev_t drm_device_id = vulkan_get_drm_device_id();
@@ -3052,7 +2899,6 @@ static bool wlserver_create( void ) {
 	if ( result != 0 )
 	{
 		wl_log.errorf_errno("Unable to open wayland socket");
-		wlr_backend_destroy( wlserver.wlr.multi_backend );
 		return false;
 	}
 
@@ -3063,14 +2909,83 @@ static bool wlserver_create( void ) {
 
 	wl_log.infof("Running compositor on wayland display '%s'", wlserver.wl_display_name);
 
-	bool bBackendStarted = wlr_backend_start( wlserver.wlr.multi_backend );
-
-	if (!bBackendStarted)
+	if ( GetBackend()->IsSessionBased() )
 	{
-		wl_log.errorf("Failed to start backend");
-		wlr_backend_destroy( wlserver.wlr.multi_backend );
-		wlserver_destroy_display();
-		return false;
+#if HAVE_DRM
+		wlserver.libinput_session = CLibinputSession::Create(
+			wlserver.event_loop,
+			wlserver.wlr.session->seat,
+			LibinputSessionCallbacks{
+				.open_restricted = []( const char *path, int flags ) -> int
+				{
+					struct wlr_device *dev = wlr_session_open_file( wlserver.wlr.session, path );
+					if ( !dev )
+						return -EACCES;
+					if ( flags & O_NONBLOCK )
+					{
+						int fd_flags = fcntl( dev->fd, F_GETFL );
+						if ( fd_flags >= 0 && !( fd_flags & O_NONBLOCK ) )
+							fcntl( dev->fd, F_SETFL, fd_flags | O_NONBLOCK );
+					}
+					s_LibinputDevices[ dev->fd ] = dev;
+					return dev->fd;
+				},
+				.close_restricted = []( int fd )
+				{
+					auto it = s_LibinputDevices.find( fd );
+					if ( it != s_LibinputDevices.end() )
+					{
+						struct wlr_device *dev = it->second;
+						s_LibinputDevices.erase( it );
+						wlr_session_close_file( wlserver.wlr.session, dev );
+					}
+				},
+				.on_device_added = []( libinput_device *dev )
+				{
+					if ( wlserver.keyboard_group && libinput_device_has_capability( dev, LIBINPUT_DEVICE_CAP_KEYBOARD ) )
+						wlserver.keyboard_group->AddDevice( reinterpret_cast<uintptr_t>( dev ) );
+					if ( libinput_device_has_capability( dev, LIBINPUT_DEVICE_CAP_TOUCH ) )
+						wlserver_touch_get_connector( dev );
+				},
+				.on_device_removed = []( libinput_device *dev )
+				{
+					s_TouchConnectors.erase( dev );
+					if ( wlserver.keyboard_group )
+						wlserver.keyboard_group->RemoveDevice( reinterpret_cast<uintptr_t>( dev ), static_cast<uint32_t>( get_time_in_nanos() / 1'000'000ul ) );
+				},
+				.on_key = []( libinput_device *dev, uint32_t time_msec, uint32_t key, bool pressed )
+				{
+					if ( wlserver.keyboard_group )
+						wlserver.keyboard_group->HandleKey( reinterpret_cast<uintptr_t>( dev ), time_msec, key, pressed );
+				},
+				.on_pointer_motion = wlserver_handle_pointer_motion,
+				.on_pointer_button = wlserver_handle_pointer_button,
+				.on_pointer_axis = wlserver_handle_pointer_axis,
+				.on_pointer_frame = wlserver_handle_pointer_frame,
+				.on_touch_down = []( libinput_device *dev, uint32_t time_msec, int32_t slot, double x, double y )
+				{
+					wlserver_touchdown( x, y, slot, time_msec, wlserver_touch_get_connector( dev ) );
+				},
+				.on_touch_up = []( libinput_device *, uint32_t time_msec, int32_t slot )
+				{
+					wlserver_touchup( slot, time_msec );
+				},
+				.on_touch_motion = []( libinput_device *dev, uint32_t time_msec, int32_t slot, double x, double y )
+				{
+					wlserver_touchmotion( x, y, slot, time_msec, false, wlserver_touch_get_connector( dev ) );
+				},
+				.on_touch_frame = wlserver_touchframe,
+			} );
+
+		if ( !wlserver.libinput_session )
+		{
+			wl_log.errorf("Failed to start libinput session");
+			wlserver_destroy_display();
+			return false;
+		}
+		if ( wlserver.keyboard_group )
+			wlserver.libinput_session->UpdateKeyboardLeds( wlserver.keyboard_group->GetLedMask() );
+#endif
 	}
 
 #if HAVE_LIBEIS
@@ -3195,7 +3110,6 @@ void wlserver_run(void)
 		if ( s_pClipboardRead )
 			wlserver_clipboard_read_finish( s_pClipboardRead, false );
 
-		wl_list_remove( &new_input_listener.link );
 		if ( wlserver.compositor )
 			wlserver.compositor->RemoveObserver( &s_CompositorObserver );
 		if ( wlserver.constraints )
@@ -3217,6 +3131,12 @@ void wlserver_run(void)
 			wl_list_remove( &s_ClientCursor.clientDestroy.link );
 		s_ClientCursor.pClient = nullptr;
 
+#if HAVE_DRM
+		wlserver.libinput_session.reset();
+		s_TouchConnectors.clear();
+		s_LibinputDevices.clear();
+#endif
+
 #if HAVE_SESSION
 		if ( wlserver.wlr.session )
 			wl_list_remove( &wlserver.session_active.link );
@@ -3229,6 +3149,8 @@ void wlserver_run(void)
 			std::unique_lock lock2(g_wlserver_xdg_shell_windows_lock);
 			wlserver.xdg_wins.clear();
 		}
+
+		wlserver.keyboard_group.reset();
 
 		delete wlserver.xdg_shell;
 		wlserver.xdg_shell = nullptr;
