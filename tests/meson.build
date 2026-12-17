@@ -11,6 +11,7 @@ gamescope_tests = executable(
 	unittest_src + [
 		'../src/color_helpers.cpp',
 		'../src/edid.cpp',
+		'../src/xwayland_server.cpp',
 		'test_color_helpers.cpp',
 		'test_convar.cpp',
 		'test_dmabuf.cpp',
@@ -29,6 +30,7 @@ gamescope_tests = executable(
 		'test_utils_string.cpp',
 		'test_utils_vblank_schedule.cpp',
 		'test_vrclient_detect.cpp',
+		'test_xwayland_server.cpp',
 		'test_lilypad_command_thread.cpp',
 		'test_lilypad_data_device.cpp',
 		'test_lilypad_delete_ptr.cpp',
@@ -55,6 +57,7 @@ gamescope_tests = executable(
 )
 
 reaper_test_helper = executable('reaper_test_helper', 'reaper_test_helper.cpp')
+xwayland_test_helper = executable('xwayland_test_helper', 'xwayland_test_helper.cpp', dependencies: [dep_wayland])
 
 test('convar', gamescope_tests, args: ['[convar]'])
 test('dmabuf', gamescope_tests, args: ['[dmabuf]'])
@@ -92,6 +95,7 @@ test('utils/process', gamescope_tests, args: ['[process]'], depends: [reaper_tes
 test('utils/string', gamescope_tests, args: ['[string]'])
 test('utils/vblank_schedule', gamescope_tests, args: ['[vblank_schedule]'])
 test('vrclient_detect', gamescope_tests, args: ['[vrclient_detect]'])
+test('xwayland_server', gamescope_tests, args: ['[xwayland_server]'], depends: [xwayland_test_helper])
 
 if get_option('enable_gamescope_wsi_layer')
 	present_timing_layer_tests = executable(

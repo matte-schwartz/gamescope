@@ -37,6 +37,7 @@
 
 struct _XDisplay;
 struct xwayland_ctx_t;
+class CXWaylandServer;
 
 struct GamescopeAcquireTimelineState
 {
@@ -92,10 +93,10 @@ public:
 	gamescope_xwayland_server_t(wl_display *display, int nIndex);
 	~gamescope_xwayland_server_t();
 
-	void on_xwayland_ready(void *data);
-	static void xwayland_ready_callback(struct wl_listener *listener, void *data);
+	void on_xwayland_ready();
 
 	bool is_xwayland_ready() const;
+	bool has_xwayland_failed() const;
 	const char *get_nested_display_name() const;
 
 	void set_wl_id( struct wlserver_x11_surface_info *surf, uint32_t id );
@@ -122,8 +123,7 @@ public:
 	int get_index() const { return m_nIndex; }
 
 private:
-	struct wlr_xwayland_server *xwayland_server = NULL;
-	struct wl_listener xwayland_ready_listener = { .notify = xwayland_ready_callback };
+	std::unique_ptr<CXWaylandServer> xwayland_server;
 
 	std::unique_ptr<lilypad::WaylandOutput> output;
 
@@ -157,9 +157,9 @@ struct wlserver_t {
 
 		struct wlr_device *device;
 		struct wl_listener device_change_listener = {};
-
-		std::vector<std::unique_ptr<gamescope_xwayland_server_t>> xwayland_servers;
 	} wlr;
+
+	std::vector<std::unique_ptr<gamescope_xwayland_server_t>> xwayland_servers;
 
 	std::unique_ptr<lilypad::Compositor> compositor;
 	std::unique_ptr<lilypad::Seat> seat;

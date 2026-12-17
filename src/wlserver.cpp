@@ -53,7 +53,6 @@
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_touch.h>
 #include <wlr/util/log.h>
-#include <wlr/xwayland/server.h>
 #include "wlr_end.hpp"
 
 #include "gamescope-xwayland-protocol.h"
@@ -63,6 +62,7 @@
 #include "gamescope-swapchain-protocol.h"
 
 #include "wlserver.hpp"
+#include "xwayland_server.hpp"
 #include "hdmi.h"
 #include "main.hpp"
 #include "steamcompmgr.hpp"
@@ -442,20 +442,14 @@ void xwayland_surface_commit( lilypad::WlSurface *surface ) {
 	}
 }
 
-void gamescope_xwayland_server_t::on_xwayland_ready(void *data)
+void gamescope_xwayland_server_t::on_xwayland_ready()
 {
 	xwayland_ready = true;
 
-	if (!xwayland_server->options.no_touch_pointer_emulation)
+	if (!xwayland_server->UsesNoTouchPointerEmulation())
 		wl_log.infof("Xwayland doesn't support -noTouchPointerEmulation, touch events might get duplicated");
 
 	dpy = XOpenDisplay( get_nested_display_name() );
-}
-
-void gamescope_xwayland_server_t::xwayland_ready_callback(struct wl_listener *listener, void *data)
-{
-	gamescope_xwayland_server_t *server = wl_container_of( listener, server, xwayland_ready_listener );
-	server->on_xwayland_ready(data);
 }
 
 static void bump_input_counter()
@@ -1304,7 +1298,7 @@ struct wl_client *gamescope_xwayland_server_t::get_client()
 	if (!xwayland_server)
 		return nullptr;
 
-	return xwayland_server->client;
+	return xwayland_server->GetClient();
 }
 
 lilypad::WaylandOutput *gamescope_xwayland_server_t::get_output()
@@ -2173,10 +2167,10 @@ void wlserver_set_output_info( const wlserver_output_info *info )
 	wlserver.output_info.phys_width = info->phys_width;
 	wlserver.output_info.phys_height = info->phys_height;
 
-	if (wlserver.wlr.xwayland_servers.empty())
+	if (wlserver.xwayland_servers.empty())
 		return;
 
-	gamescope_xwayland_server_t *server = wlserver.wlr.xwayland_servers[0].get();
+	gamescope_xwayland_server_t *server = wlserver.xwayland_servers[0].get();
 	server->update_output_info();
 }
 
@@ -2203,16 +2197,16 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	/* We create one wl_output global per Xwayland server, to easily have
 	 * per-server output configuration. Only expose the wl_output belonging to
 	 * the server. */
-	for (size_t i = 0; i < wlserver.wlr.xwayland_servers.size(); i++) {
-		gamescope_xwayland_server_t *server = wlserver.wlr.xwayland_servers[i].get();
+	for (size_t i = 0; i < wlserver.xwayland_servers.size(); i++) {
+		gamescope_xwayland_server_t *server = wlserver.xwayland_servers[i].get();
 		if (server && server->get_client() == client)
 			return matchesServerOutput(server);
 	}
 
-	if (wlserver.wlr.xwayland_servers.empty())
+	if (wlserver.xwayland_servers.empty())
 		return false;
 
-	gamescope_xwayland_server_t *server = wlserver.wlr.xwayland_servers[0].get();
+	gamescope_xwayland_server_t *server = wlserver.xwayland_servers[0].get();
 	/* If we aren't an xwayland server, then only expose the first wl_output
 	 * that's associated with from server 0. */
 	return matchesServerOutput(server);
@@ -2345,19 +2339,16 @@ gamescope_xwayland_server_t::gamescope_xwayland_server_t(wl_display *display, in
 {
 	m_nIndex = nIndex;
 
-	struct wlr_xwayland_server_options xwayland_options = {
-		.lazy = false,
-		.enable_wm = false,
+	XWaylandServerOptions xwayland_options = {
 		.no_touch_pointer_emulation = g_bNoTouchPointerEmulation,
 		.force_xrandr_emulation = true,
 	};
-	xwayland_server = wlr_xwayland_server_create(display, &xwayland_options);
+	xwayland_server = CXWaylandServer::Create(display, xwayland_options, [this] { on_xwayland_ready(); });
 	if (!xwayland_server)
 	{
 		wl_log.errorf("Failed to create Xwayland server");
 		exit(1);
 	}
-	wl_signal_add(&xwayland_server->events.ready, &xwayland_ready_listener);
 
 	int refresh = g_nNestedRefresh;
 	if (refresh == 0) {
@@ -2401,10 +2392,7 @@ gamescope_xwayland_server_t::~gamescope_xwayland_server_t()
 	}
 	content_overrides.clear();
 
-	wl_list_remove(&xwayland_ready_listener.link);
-
-	wlr_xwayland_server_destroy(xwayland_server);
-	xwayland_server = nullptr;
+	xwayland_server.reset();
 }
 
 void gamescope_xwayland_server_t::update_output_info()
@@ -2970,7 +2958,7 @@ static void wlserver_handle_request_set_cursor( const lilypad::SeatCursorRequest
 		return;
 
 	struct wl_client *pClient = req.client;
-	for ( auto &pServer : wlserver.wlr.xwayland_servers )
+	for ( auto &pServer : wlserver.xwayland_servers )
 	{
 		if ( pServer && pServer->get_client() == pClient )
 			return;
@@ -3328,12 +3316,16 @@ static bool wlserver_create( void ) {
 	for (int i = 0; i < g_nXWaylandCount; i++)
 	{
 		auto server = std::make_unique<gamescope_xwayland_server_t>(wlserver.display, i);
-		wlserver.wlr.xwayland_servers.emplace_back(std::move(server));
+		wlserver.xwayland_servers.emplace_back(std::move(server));
 	}
 
-	for (size_t i = 0; i < wlserver.wlr.xwayland_servers.size(); i++)
+	for (size_t i = 0; i < wlserver.xwayland_servers.size(); i++)
 	{
-		while (!wlserver.wlr.xwayland_servers[i]->is_xwayland_ready()) {
+		while (!wlserver.xwayland_servers[i]->is_xwayland_ready()) {
+			if (wlserver.xwayland_servers[i]->has_xwayland_failed()) {
+				wl_log.errorf("Xwayland server #%zu failed to start", i);
+				return false;
+			}
 			wl_display_flush_clients(wlserver.display);
 			int ret = wl_event_loop_dispatch(wlserver.event_loop, -1);
 			if (ret < 0) {
@@ -3407,9 +3399,8 @@ void wlserver_run(void)
 	std::unique_lock<std::mutex> xwayland_server_guard(g_SteamCompMgrXWaylandServerMutex);
 	wlserver_emit_and_wait( []
 	{
-		// We need to shutdown Xwayland before disconnecting all clients, otherwise
-		// wlroots will restart it automatically.
-		wlserver.wlr.xwayland_servers.clear();
+		// Shut down Xwayland before disconnecting all clients so exit is not treated as a crash
+		wlserver.xwayland_servers.clear();
 
 		for ( auto &entry : wlserver.childPresentations )
 			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
@@ -5166,9 +5157,9 @@ void wlserver_touchframe()
 
 gamescope_xwayland_server_t *wlserver_get_xwayland_server( size_t index )
 {
-	if (index >= wlserver.wlr.xwayland_servers.size() )
+	if (index >= wlserver.xwayland_servers.size() )
 		return NULL;
-	return wlserver.wlr.xwayland_servers[index].get();
+	return wlserver.xwayland_servers[index].get();
 }
 
 const char *wlserver_get_wl_display_name( void )
@@ -5254,7 +5245,8 @@ void gamescope_xwayland_server_t::set_wl_id( struct wlserver_x11_surface_info *s
 	{
 		if (surf->main_surface)
 		{
-			struct wl_resource *old_resource = wl_client_get_object( xwayland_server->client, surf->wl_id );
+			struct wl_client *client = get_client();
+			struct wl_resource *old_resource = client ? wl_client_get_object( client, surf->wl_id ) : nullptr;
 			if (!old_resource)
 			{
 				wl_log.errorf("wlserver_x11_surface_info had bad wl_id? Oh no! %d", surf->wl_id);
@@ -5285,7 +5277,8 @@ void gamescope_xwayland_server_t::set_wl_id( struct wlserver_x11_surface_info *s
 	wl_list_insert( &pending_surfaces, &surf->pending_link );
 
 	
-	struct wl_resource *resource = wl_client_get_object( xwayland_server->client, id );
+	struct wl_client *client = get_client();
+	struct wl_resource *resource = client ? wl_client_get_object( client, id ) : nullptr;
 	if ( resource != nullptr )
 	{
 		lilypad::WlSurface *surface = lilypad::WlSurface::TryFromResource( resource );
@@ -5311,6 +5304,11 @@ bool gamescope_xwayland_server_t::is_xwayland_ready() const
 	return xwayland_ready;
 }
 
+bool gamescope_xwayland_server_t::has_xwayland_failed() const
+{
+	return !xwayland_server || xwayland_server->HasFailed();
+}
+
 _XDisplay *gamescope_xwayland_server_t::get_xdisplay()
 {
 	return dpy;
@@ -5318,7 +5316,7 @@ _XDisplay *gamescope_xwayland_server_t::get_xdisplay()
 
 const char *gamescope_xwayland_server_t::get_nested_display_name() const
 {
-	return xwayland_server->display_name;
+	return xwayland_server->GetDisplayName();
 }
 
 void wlserver_x11_surface_info_finish( struct wlserver_x11_surface_info *surf )
@@ -5426,9 +5424,13 @@ uint32_t wlserver_make_new_xwayland_server()
 {
 	assert( wlserver_is_command_thread() );
 
-	auto& server = wlserver.wlr.xwayland_servers.emplace_back(std::make_unique<gamescope_xwayland_server_t>(wlserver.display, (int)wlserver.wlr.xwayland_servers.size()));
+	auto& server = wlserver.xwayland_servers.emplace_back(std::make_unique<gamescope_xwayland_server_t>(wlserver.display, (int)wlserver.xwayland_servers.size()));
 
 	while (!server->is_xwayland_ready()) {
+		if (server->has_xwayland_failed()) {
+			wlserver.xwayland_servers.pop_back();
+			return ~0u;
+		}
 		wl_display_flush_clients(wlserver.display);
 		if (wl_event_loop_dispatch(wlserver.event_loop, -1) < 0) {
 			wl_log.errorf("wl_event_loop_dispatch failed\n");
@@ -5436,12 +5438,12 @@ uint32_t wlserver_make_new_xwayland_server()
 		}
 	}
 
-	return uint32_t(wlserver.wlr.xwayland_servers.size() - 1);
+	return uint32_t(wlserver.xwayland_servers.size() - 1);
 }
 
 void wlserver_destroy_xwayland_server(gamescope_xwayland_server_t *server)
 {
 	assert( wlserver_is_command_thread() );
 
-	std::erase_if(wlserver.wlr.xwayland_servers, [=](const auto& other) { return other.get() == server; });
+	std::erase_if(wlserver.xwayland_servers, [=](const auto& other) { return other.get() == server; });
 }
