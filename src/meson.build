@@ -183,6 +183,8 @@ if drm_dep.found()
   src += 'Backends/DRMBackend.cpp'
   src += 'modegen.cpp'
   src += 'libinput_session.cpp'
+  src += 'session.cpp'
+  libseat_dep = dependency('libseat', version: '>= 0.2.0', required: true)
   liftoff_dep = dependency(
     'libliftoff',
     version: ['>= 0.5.0', '< 0.6.0'],
@@ -190,6 +192,7 @@ if drm_dep.found()
     default_options: ['default_library=static'],
   )
 else
+  libseat_dep = dependency('', required: false)
   liftoff_dep = dependency('', required: false)
 endif
 
@@ -258,7 +261,7 @@ gamescope_version = configure_file(
       xkbcommon, thread_dep, sdl2_dep, wlroots_dep,
       vulkan_dep, liftoff_dep, dep_xtst, dep_xmu, cap_dep, epoll_dep, pipewire_dep, librt_dep,
       stb_dep, displayinfo_dep, openvr_dep, dep_xcursor, avif_dep, dep_xi,
-      libdecor_dep, eis_dep, luajit_dep, libinput_dep, pixman_dep, udev_dep, systemd_dep,
+      libdecor_dep, eis_dep, luajit_dep, libinput_dep, libseat_dep, pixman_dep, udev_dep, systemd_dep,
       lilypad_dep,
     ],
     install: true,
