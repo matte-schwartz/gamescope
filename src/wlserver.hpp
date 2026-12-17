@@ -39,6 +39,8 @@ struct xwayland_ctx_t;
 class CXWaylandServer;
 class CKeyboardGroup;
 class CLibinputSession;
+class CSession;
+struct SessionDevice;
 
 struct GamescopeAcquireTimelineState
 {
@@ -150,12 +152,10 @@ struct wlserver_t {
 	struct wl_event_loop *event_loop;
 	char wl_display_name[32];
 
-	struct {
-		struct wlr_session *session;
-
-		struct wlr_device *device;
-		struct wl_listener device_change_listener = {};
-	} wlr;
+#if HAVE_SESSION
+	std::unique_ptr<CSession> session;
+	SessionDevice *kms_device = nullptr;
+#endif
 
 	std::vector<std::unique_ptr<gamescope_xwayland_server_t>> xwayland_servers;
 #if HAVE_DRM
@@ -233,8 +233,6 @@ struct wlserver_t {
 		char *description;
 		int phys_width, phys_height; // millimeters
 	} output_info;
-
-	struct wl_listener session_active;
 
 	lilypad::XdgShell *xdg_shell = nullptr;
 	lilypad::WlrLayerShellV1 *layer_shell_v1 = nullptr;
