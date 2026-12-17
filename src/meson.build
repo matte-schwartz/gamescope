@@ -105,7 +105,23 @@ reshade_include = include_directories([
 
 sol2_include = include_directories(['../thirdparty'])
 
-required_wlroots_features = ['xwayland']
+required_wlroots_features = []
+
+xwayland_dep = dependency('xwayland', required: false)
+if xwayland_dep.found()
+  xwayland_path = xwayland_dep.get_variable('xwayland')
+  have_xwayland_listenfd = xwayland_dep.get_variable('have_listenfd', default_value: 'false') == 'true'
+  have_xwayland_no_touch_pointer_emulation = xwayland_dep.get_variable('have_no_touch_pointer_emulation', default_value: 'false') == 'true'
+  have_xwayland_force_xrandr_emulation = xwayland_dep.get_variable('have_force_xrandr_emulation', default_value: 'false') == 'true'
+else
+  xwayland_prog = find_program('Xwayland', required: true)
+  xwayland_path = xwayland_prog.full_path()
+  xwayland_help_cmd = run_command(xwayland_prog, ['-help'], check: false)
+  xwayland_help = xwayland_help_cmd.stdout() + xwayland_help_cmd.stderr()
+  have_xwayland_listenfd = xwayland_help.contains('-listenfd')
+  have_xwayland_no_touch_pointer_emulation = xwayland_help.contains('-noTouchPointerEmulation')
+  have_xwayland_force_xrandr_emulation = xwayland_help.contains('-force-xrandr-emulation')
+endif
 
 src = [
   'Backends/HeadlessBackend.cpp',
@@ -125,6 +141,7 @@ src = [
   'edid.cpp',
   'mode_list_file.cpp',
   'wlserver.cpp',
+  'xwayland_server.cpp',
   'vblankmanager.cpp',
   'rendervulkan.cpp',
   'log.cpp',
@@ -186,6 +203,10 @@ gamescope_cpp_args += '-DHAVE_AVIF=@0@'.format(avif_dep.found().to_int())
 gamescope_cpp_args += '-DHAVE_LIBCAP=@0@'.format(cap_dep.found().to_int())
 gamescope_cpp_args += '-DHAVE_LIBEIS=@0@'.format(eis_dep.found().to_int())
 gamescope_cpp_args += '-DHAVE_SCRIPTING=1'
+gamescope_cpp_args += '-DXWAYLAND_PATH="@0@"'.format(xwayland_path)
+gamescope_cpp_args += '-DHAVE_XWAYLAND_LISTENFD=@0@'.format(have_xwayland_listenfd.to_int())
+gamescope_cpp_args += '-DHAVE_XWAYLAND_NO_TOUCH_POINTER_EMULATION=@0@'.format(have_xwayland_no_touch_pointer_emulation.to_int())
+gamescope_cpp_args += '-DHAVE_XWAYLAND_FORCE_XRANDR_EMULATION=@0@'.format(have_xwayland_force_xrandr_emulation.to_int())
 
 src += spirv_shaders
 src += protocols_server_src
