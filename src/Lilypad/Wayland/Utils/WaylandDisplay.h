@@ -5,6 +5,9 @@
 #include <Lilypad/Wayland/Utils/WaylandClient.h>
 #include <Lilypad/Wayland/Utils/WaylandListener.h>
 
+#include <Lilypad/DRM/DrmModifierProvider.h>
+#include <Lilypad/DRM/ShmFormatProvider.h>
+
 #include <Lilypad/Utils/Waitable.h>
 #include <Lilypad/Utils/CommandThread.h>
 #include <Lilypad/Utils/DeletePtr.h>
@@ -157,6 +160,23 @@ namespace lilypad
             new WaylandClient{ this, client };
         }
 
+        // Stands where Lilypad links its render device, which is one of these.
+        void LinkDrmModifierProvider(Rc<IDrmModifierProvider> provider, dev_t device)
+        {
+            m_modifierProvider = std::move(provider);
+            m_drmDevice = device;
+        }
+
+        const Rc<IDrmModifierProvider> &GetDrmModifierProvider() const { return m_modifierProvider; }
+        dev_t GetDrmDevice() const { return m_drmDevice; }
+
+        void LinkShmFormatProvider(Rc<IShmFormatProvider> provider)
+        {
+            m_shmFormatProvider = std::move(provider);
+        }
+
+        const Rc<IShmFormatProvider> &GetShmFormatProvider() const { return m_shmFormatProvider; }
+
         bool IsCommandThread()
         {
             return pthread_self() == m_thread.GetThreadHandle();
@@ -178,6 +198,10 @@ namespace lilypad
         std::vector<std::unique_ptr<IWaylandProtocol>> m_protocols;
 
         bool m_destructing = false;
+
+        Rc<IDrmModifierProvider> m_modifierProvider;
+        dev_t m_drmDevice = 0;
+        Rc<IShmFormatProvider> m_shmFormatProvider;
 
         bool m_available = false;
         char m_socketName[32]{};
