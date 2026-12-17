@@ -5,6 +5,9 @@
 #include <Lilypad/Wayland/Utils/WaylandClient.h>
 #include <Lilypad/Wayland/Utils/WaylandListener.h>
 
+#include <Lilypad/DRM/DrmModifierProvider.h>
+#include <Lilypad/DRM/ShmFormatProvider.h>
+
 #include <Lilypad/Utils/Waitable.h>
 #include <Lilypad/Utils/CommandThread.h>
 #include <Lilypad/Utils/DeletePtr.h>
@@ -14,7 +17,6 @@
 
 #include <cassert>
 #include <memory>
-#include <unordered_set>
 
 namespace lilypad
 {
@@ -90,7 +92,11 @@ namespace lilypad
         void OnService()
         {
             if (m_display)
-                wl_display_flush_clients(m_display);
+            {
+                wl_event_loop_dispatch_idle(m_eventLoop);
+                if (m_display)
+                    wl_display_flush_clients(m_display);
+            }
         }
 
         // Commands still run after the display is destroyed.
@@ -157,6 +163,24 @@ namespace lilypad
             new WaylandClient{ this, client };
         }
 
+        void LinkDrmModifierProvider(Rc<IDrmModifierProvider> provider, dev_t device, int drmFd = -1)
+        {
+            m_modifierProvider = std::move(provider);
+            m_drmDevice = device;
+            m_drmRenderFd = drmFd;
+        }
+
+        const Rc<IDrmModifierProvider> &GetDrmModifierProvider() const { return m_modifierProvider; }
+        dev_t GetDrmDevice() const { return m_drmDevice; }
+        int GetDrmRenderFd() const { return m_drmRenderFd; }
+
+        void LinkShmFormatProvider(Rc<IShmFormatProvider> provider)
+        {
+            m_shmFormatProvider = std::move(provider);
+        }
+
+        const Rc<IShmFormatProvider> &GetShmFormatProvider() const { return m_shmFormatProvider; }
+
         bool IsCommandThread()
         {
             return pthread_self() == m_thread.GetThreadHandle();
@@ -178,6 +202,11 @@ namespace lilypad
         std::vector<std::unique_ptr<IWaylandProtocol>> m_protocols;
 
         bool m_destructing = false;
+
+        Rc<IDrmModifierProvider> m_modifierProvider;
+        dev_t m_drmDevice = 0;
+        int m_drmRenderFd = -1; // not owned.
+        Rc<IShmFormatProvider> m_shmFormatProvider;
 
         bool m_available = false;
         char m_socketName[32]{};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -62,6 +63,11 @@ namespace lilypad
 
     template <typename T>
     using Limits = std::numeric_limits<T>;
+
+    constexpr i32 ClampI32(i64 value)
+    {
+        return static_cast<i32>(std::clamp<i64>(value, Limits<i32>::min(), Limits<i32>::max()));
+    }
 
     template <size_t Length, size_t Alignment>
     struct AlignedStorage
