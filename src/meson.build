@@ -11,6 +11,7 @@ dep_xmu = dependency('xmu')
 dep_xi = dependency('xi')
 
 drm_dep = dependency('libdrm', version: '>= 2.4.113', required: get_option('drm_backend'))
+libdrm_dep = dependency('libdrm', version: '>= 2.4.113')
 eis_dep = dependency('libeis-1.0', required : get_option('input_emulation'))
 
 wayland_server = dependency('wayland-server', version: '>=1.23')
@@ -23,22 +24,6 @@ avif_dep = dependency('libavif', version: '>=1.0.0', required: get_option('avif_
 pixman_dep = dependency('pixman-1')
 udev_dep = dependency('libudev')
 systemd_dep = dependency('libsystemd', required: false)
-
-wlroots_dep = dependency(
-  'wlroots-0.20',
-  version: ['>= 0.20.0', '< 0.21.0'],
-  fallback: 'wlroots',
-  default_options: [
-    'default_library=static',
-    'examples=false',
-    'xwayland=enabled',
-    'backends=libinput',
-    'renderers=[]',
-    'allocators=[]',
-    'session=enabled',
-    'werror=false',
-  ],
-)
 
 displayinfo_dep = dependency(
   'libdisplay-info',
@@ -105,8 +90,6 @@ reshade_include = include_directories([
 
 sol2_include = include_directories(['../thirdparty'])
 
-required_wlroots_features = []
-
 xwayland_dep = dependency('xwayland', required: false)
 if xwayland_dep.found()
   xwayland_path = xwayland_dep.get_variable('xwayland')
@@ -164,8 +147,7 @@ lib_lilypad = static_library(
   'lilypad',
   ['Lilypad/Core/Convar.cpp', 'Lilypad/Core/Log.cpp', 'Lilypad/Wayland/Core/wl_data_device.cpp', 'Lilypad/Wayland/Core/wl_subcompositor.cpp', 'Lilypad/Wayland/LinuxDmabuf/linux_dmabuf_v1.cpp', 'Lilypad/Wayland/WLR/wlr_layer_shell_v1.cpp', 'Lilypad/Wayland/WP/wp_presentation.cpp', 'Lilypad/Wayland/WP/zwp_pointer_constraints_v1.cpp', 'Lilypad/Wayland/WP/zwp_relative_pointer_v1.cpp', 'Lilypad/Wayland/XDG/xdg_shell.cpp', dmabuf_server_header, layer_shell_server_header, pointer_constraints_server_header, presentation_server_header, relative_pointer_server_header, xdg_shell_server_header],
   cpp_args: lilypad_cpp_args + ['-include', 'Lilypad/Core/Pch.h'],
-  # Asked for again, as drm_dep is not looked up when the DRM backend is off.
-  dependencies: [dependency('libdrm'), wayland_server, pixman_dep, xkbcommon],
+  dependencies: [libdrm_dep, wayland_server, pixman_dep, xkbcommon],
   override_options: lilypad_cpp_std,
 )
 lilypad_dep = declare_dependency(
@@ -228,12 +210,6 @@ if openvr_dep.found()
   src += 'Backends/OpenVRBackend.cpp'
 endif
 
-foreach feat : required_wlroots_features
-  if wlroots_dep.get_variable('have_' + feat) != 'true'
-    error('Cannot use wlroots built without ' + feat + ' support')
-  endif
-endforeach
-
 cc = meson.get_compiler('c')
 compiler_name = cc.get_id()
 compiler_version = cc.version()
@@ -257,8 +233,8 @@ gamescope_version = configure_file(
     include_directories : [reshade_include, sol2_include],
     dependencies: [
       dep_wayland, dep_x11, dep_xdamage, dep_xcomposite, dep_xrender, dep_xext, dep_xfixes,
-      dep_xxf86vm, dep_xres, glm_dep, drm_dep, wayland_server,
-      xkbcommon, thread_dep, sdl2_dep, wlroots_dep,
+      dep_xxf86vm, dep_xres, glm_dep, libdrm_dep, wayland_server,
+      xkbcommon, thread_dep, sdl2_dep,
       vulkan_dep, liftoff_dep, dep_xtst, dep_xmu, cap_dep, epoll_dep, pipewire_dep, librt_dep,
       stb_dep, displayinfo_dep, openvr_dep, dep_xcursor, avif_dep, dep_xi,
       libdecor_dep, eis_dep, luajit_dep, libinput_dep, libseat_dep, pixman_dep, udev_dep, systemd_dep,

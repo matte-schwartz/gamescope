@@ -15,10 +15,6 @@ if not (fallbacks.contains('libliftoff') and fallbacks.contains('vkroots'))
   error('!!!"force_fallback_for" is missing entries!!!\n\tPlease do not remove entries from force_fallback_for if you are packaging the project.\n\tWe pull in these projects at specific commits/forks/builds for a reason.\n\tIf you are not packaging, remove this line to continue.')
 endif
 
-add_project_arguments([
-  '-DWLR_USE_UNSTABLE',
-], language: 'cpp')
-
 cppc = meson.get_compiler('cpp')
 
 data_dir = get_option('datadir')
