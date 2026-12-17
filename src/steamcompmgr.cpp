@@ -1832,7 +1832,7 @@ static steamcompmgr_win_t * find_win( xwayland_ctx_t *ctx, lilypad::WlSurface *s
 
 static gamescope::CBufferMemoizer s_BufferMemos;
 
-static bool buffer_get_dmabuf( lilypad::WlBuffer *buf, struct wlr_dmabuf_attributes *dmabuf )
+static bool buffer_get_dmabuf( lilypad::WlBuffer *buf, struct dmabuf_attributes *dmabuf )
 {
 	if ( !buf || !buf->TextureRef().IsDmabuf() )
 		return false;
@@ -1879,7 +1879,7 @@ import_commit (
 		return commit;
 	}
 
-	struct wlr_dmabuf_attributes dmabuf = {0};
+	struct dmabuf_attributes dmabuf = {0};
 	gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 	if ( buffer_get_dmabuf( buf.get(), &dmabuf ) )
 	{
@@ -8975,7 +8975,7 @@ static std::optional<VulkanTimelinePoint_t> GetBufferWait( PooledImage_t &image,
 	if ( pAcquirePoint )
 		return VulkanTimelinePoint_t{ pAcquirePoint->GetTimeline()->ToVkSemaphore(), pAcquirePoint->GetPoint() };
 
-	struct wlr_dmabuf_attributes dmabuf = {0};
+	struct dmabuf_attributes dmabuf = {0};
 	if ( !buffer_get_dmabuf( pBuffer, &dmabuf ) )
 		return VulkanTimelinePoint_t{};
 
@@ -9338,7 +9338,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	}
 	else
 	{
-		struct wlr_dmabuf_attributes dmabuf = {0};
+		struct dmabuf_attributes dmabuf = {0};
 		if ( buffer_get_dmabuf( buf.get(), &dmabuf ) )
 		{
 			fence = dup( dmabuf.fd[0] );
@@ -9459,7 +9459,7 @@ static void check_new_non_toplevel_res()
 	{
 		if ( !s_BufferMemos.LookupVulkanTexture( import.buf.get() ) )
 		{
-			struct wlr_dmabuf_attributes dmabuf = {};
+			struct dmabuf_attributes dmabuf = {};
 			gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 			if ( buffer_get_dmabuf( import.buf.get(), &dmabuf ) )
 				pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );

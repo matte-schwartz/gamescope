@@ -81,9 +81,7 @@ enum EStreamColorspace : int
 #include <atomic>
 #include <wayland-server-core.h>
 
-#include "wlr_begin.hpp"
-#include <wlr/render/dmabuf.h>
-#include "wlr_end.hpp"
+#include "dmabuf.h"
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -161,7 +159,7 @@ public:
 		VkImageType imageType;
 	};
 
-	bool BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, wlr_dmabuf_attributes *pDMA = nullptr, uint32_t contentWidth = 0, uint32_t contentHeight = 0, CVulkanTexture *pExistingImageToReuseMemory = nullptr, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb = nullptr );
+	bool BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, dmabuf_attributes *pDMA = nullptr, uint32_t contentWidth = 0, uint32_t contentHeight = 0, CVulkanTexture *pExistingImageToReuseMemory = nullptr, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb = nullptr );
 	bool BInitFromSwapchain( VkImage image, uint32_t width, uint32_t height, VkFormat format );
 
 	uint32_t AddRef() override;
@@ -184,7 +182,7 @@ public:
 	inline uint8_t *mappedData() { return m_pMappedData; }
 	inline VkFormat format() const { return m_format; }
 	inline bool transferSrc() const { return m_bTransferSrc; }
-	inline const struct wlr_dmabuf_attributes& dmabuf() { return m_dmabuf; }
+	inline const struct dmabuf_attributes& dmabuf() { return m_dmabuf; }
 	inline VkImage vkImage() { return m_vkImage; }
 	inline bool outputImage() { return m_bOutputImage; }
 	inline bool externalImage() { return m_bExternal; }
@@ -252,7 +250,7 @@ private:
 
 	EStreamColorspace m_streamColorspace = k_EStreamColorspace_Unknown;
 
-	struct wlr_dmabuf_attributes m_dmabuf = {};
+	struct dmabuf_attributes m_dmabuf = {};
 };
 
 struct vec2_t
@@ -469,7 +467,7 @@ bool vulkan_init(VkInstance instance, VkSurfaceKHR surface);
 bool vulkan_init_formats(void);
 bool vulkan_make_output();
 
-gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct dmabuf_attributes *pDMA, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
 gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
 
 std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
@@ -501,7 +499,7 @@ std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, 
 
 lilypad::Rc<lilypad::IDrmModifierProvider> vulkan_get_drm_modifier_provider( void );
 lilypad::Rc<lilypad::IShmFormatProvider> vulkan_get_shm_format_provider( void );
-bool vulkan_dmabuf_from_lilypad( const lilypad::DmabufAttributes &src, struct wlr_dmabuf_attributes &dst );
+bool vulkan_dmabuf_from_lilypad( const lilypad::DmabufAttributes &src, struct dmabuf_attributes &dst );
 gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_lilypad_buffer( lilypad::WlBuffer *buf, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb );
 dev_t vulkan_get_drm_device_id( void );
 

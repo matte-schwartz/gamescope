@@ -16,10 +16,7 @@
 
 #include "Utils/Algorithm.h"
 
-#include "wlr_begin.hpp"
 #include <xkbcommon/xkbcommon.h>
-#include <wlr/types/wlr_keyboard.h>
-#include "wlr_end.hpp"
 
 using namespace std::literals;
 
