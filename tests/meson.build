@@ -53,7 +53,7 @@ gamescope_tests = executable(
 		'test_lilypad_xdg_shell.cpp',
 	] + swapchain_client_src + limiter_client_src + dmabuf_client_src + layer_shell_client_src + pointer_constraints_client_src + presentation_client_src + relative_pointer_client_src + xdg_shell_client_src + [swapchain_server_header],
 	include_directories: [srcdir, sol2_include],
-	dependencies: [catch2_dep, luajit_dep, cap_dep, displayinfo_dep, drm_dep, glm_dep, vulkan_dep, wlroots_dep, dep_wayland, wayland_server, pixman_dep, lilypad_dep, xkbcommon],
+	dependencies: [catch2_dep, luajit_dep, cap_dep, displayinfo_dep, libdrm_dep, glm_dep, vulkan_dep, dep_wayland, wayland_server, pixman_dep, lilypad_dep, xkbcommon],
 	cpp_args: gamescope_cpp_args,
 	override_options: lilypad_cpp_std,
 )
