@@ -153,7 +153,7 @@ namespace gamescope
 
 		virtual std::shared_ptr<BackendBlob> CreateBackendBlob( const std::type_info &type, std::span<const uint8_t> data ) override;
 
-        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
+        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( dmabuf_attributes *pDmaBuf ) override;
 		virtual bool UsesModifiers() const override;
 		virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
 
@@ -481,7 +481,7 @@ namespace gamescope
 		return std::make_shared<BackendBlob>( data );
 	}
 
-	PrivateRc<IBackendFb> CSDLBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
+	PrivateRc<IBackendFb> CSDLBackend::ImportDmabufToBackend( dmabuf_attributes *pDmaBuf )
 	{
 		return new CBaseBackendFb();
 	}

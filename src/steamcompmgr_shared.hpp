@@ -5,8 +5,6 @@
 #include <string>
 #include <utility>
 
-#include <wlr/util/box.h>
-
 #include "xwayland_ctx.hpp"
 #include "Timeline.h"
 #include "gamescope-control-protocol.h"

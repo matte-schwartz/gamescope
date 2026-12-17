@@ -21,7 +21,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include <libdecor.h>
 
-#include "wlr_begin.hpp"
+extern "C" {
 #include <wayland-client.h>
 #include <xdg-shell-client-protocol.h>
 #include <linux-dmabuf-v1-client-protocol.h>
@@ -35,7 +35,7 @@
 #include <primary-selection-unstable-v1-client-protocol.h>
 #include <fractional-scale-v1-client-protocol.h>
 #include <xdg-toplevel-icon-v1-client-protocol.h>
-#include "wlr_end.hpp"
+}
 
 #include "drm_include.h"
 
@@ -688,7 +688,7 @@ namespace gamescope
 
         virtual std::shared_ptr<BackendBlob> CreateBackendBlob( const std::type_info &type, std::span<const uint8_t> data ) override;
 
-        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
+        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( dmabuf_attributes *pDmaBuf ) override;
         virtual bool UsesModifiers() const override;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
 
@@ -2287,7 +2287,7 @@ namespace gamescope
         return std::make_shared<BackendBlob>( data );
     }
 
-    PrivateRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
+    PrivateRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( dmabuf_attributes *pDmaBuf )
     {
         zwp_linux_buffer_params_v1 *pBufferParams = zwp_linux_dmabuf_v1_create_params( m_pLinuxDmabuf );
         if ( !pBufferParams )

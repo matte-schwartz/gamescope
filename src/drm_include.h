@@ -5,10 +5,7 @@
 #include <drm_fourcc.h>
 #include <drm_mode.h>
 
-#include "wlr_begin.hpp"
-#include <wlr/render/dmabuf.h>
-#include <wlr/render/drm_format_set.h>
-#include "wlr_end.hpp"
+#include "dmabuf.h"
 
 #include "hdmi.h"
 
