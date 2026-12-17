@@ -2,11 +2,13 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "lilypad_test_display.hpp"
+#include "WaylandServer/SurfaceTree.h"
 
 #include <Lilypad/Wayland/Core/wl_compositor.h>
 #include <Lilypad/Wayland/Core/wl_output.h>
 #include <Lilypad/Wayland/Core/wl_seat.h>
 #include <Lilypad/Wayland/Core/wl_shm.h>
+#include <Lilypad/Wayland/Core/wl_subcompositor.h>
 #include <Lilypad/Wayland/XDG/xdg_shell.h>
 
 #include <xdg-shell-client-protocol.h>
@@ -920,6 +922,50 @@ TEST_CASE( "xdg_shell protocol errors", "[wayland_xdg_shell]" )
                 xdg_surface_destroy( popup->x );
                 wl_surface_destroy( popup->s );
             }
+        }
+
+        SECTION( "queued SHM children cannot outlive a destroyed popup" )
+        {
+            Rc<WaylandGlobal> global;
+            test.server.Run( [&]
+            {
+                global = WaylandGlobal::Create<WlSubcompositor>( test.server.display.GetWlDisplay() );
+            } );
+            auto *subcompositor = test.client.Bind<wl_subcompositor>( &wl_subcompositor_interface, WlSubcompositor::Version );
+            auto popup = makePopup( root.xdg, pos, true );
+            wl_surface *child = wl_compositor_create_surface( test.compositor );
+            wl_subsurface *sub = wl_subcompositor_get_subsurface( subcompositor, child, popup->s );
+            wl_subsurface_set_desync( sub );
+            wl_surface_attach( child, popBuf, 0, 0 );
+            wl_surface_commit( child );
+            Rc<WlSurface> childObj = test.client.ServerObject<WlSurface>( child );
+
+            auto getLink = [&]
+            {
+                REQUIRE( test.client.Roundtrip() >= 0 );
+                gamescope::WaylandServer::ChildSurfaceLink link;
+                test.server.Run( [&] { link = gamescope::WaylandServer::GetChildSurfaceLink( childObj.get() ); } );
+                return link;
+            };
+            REQUIRE( getLink().root == root.serverXdg->GetSurface() );
+            xdg_popup_destroy( popup->p );
+            auto link = getLink();
+            REQUIRE_FALSE( link.root );
+            REQUIRE_FALSE( link.CanKeepTexture( true ) );
+            xdg_surface_destroy( popup->x );
+            link = getLink();
+            REQUIRE_FALSE( link.root );
+            REQUIRE_FALSE( link.CanKeepTexture( true ) );
+
+            wl_subsurface_destroy( sub );
+            wl_surface_destroy( child );
+            wl_surface_destroy( popup->s );
+            wl_subcompositor_destroy( subcompositor );
+            test.server.Run( [&]
+            {
+                childObj = nullptr;
+                global = nullptr;
+            } );
         }
 
         SECTION( "dismissing unmapped popup still notifies surface unmap" )

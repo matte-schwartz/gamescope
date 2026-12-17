@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "lilypad_test_display.hpp"
+#include "WaylandServer/SurfaceTree.h"
 
 #include <Lilypad/Wayland/Core/wl_compositor.h>
 #include <Lilypad/Wayland/Core/wl_shm.h>
@@ -467,6 +468,89 @@ TEST_CASE( "wl_surface subsurface traversal and hit-testing", "[wayland_subsurfa
     // Min (-5, -4) and max at leaf (26 + 4, 25 + 4) = (30, 29) give width 35 and height 33.
     REQUIRE( extents == SurfaceBox{ -5, -4, 35, 33 } );
 
+
+    // Gamescope paints only above-parent branches at the root.
+    WlSurface *rootFromLeaf = nullptr;
+    WlSurface *hitAbove = nullptr;
+    WlSurface *hitFallthrough = nullptr;
+    WlSurface *hitBelow = nullptr;
+    WlSurface *hitLeaf = nullptr;
+    double subX = 0.0, subY = 0.0;
+    double leafX = 0.0, leafY = 0.0;
+    bool inParent = false;
+    bool inAbove = false;
+    bool inSelf = false;
+    bool inBelow = true;
+    bool parentInLeaf = true;
+    test.server.Run( [&]
+    {
+        using namespace gamescope::WaylandServer;
+        auto visible = [&]( WlSurface *s ) { return s != leafObj.get(); };
+        rootFromLeaf = GetChildSurfaceLink( leafObj.get() ).root;
+        inParent = SurfaceInSubtree( leafObj.get(), parentObj.get() );
+        inAbove = SurfaceInSubtree( leafObj.get(), aboveObj.get() );
+        inSelf = SurfaceInSubtree( leafObj.get(), leafObj.get() );
+        inBelow = SurfaceInSubtree( leafObj.get(), belowObj.get() );
+        parentInLeaf = SurfaceInSubtree( parentObj.get(), leafObj.get() );
+        hitBelow = ChildSurfaceAt( parentObj.get(), -2.0, -1.0, &subX, &subY, visible );
+        hitAbove = ChildSurfaceAt( parentObj.get(), 15.5, 15.0, &subX, &subY, visible );
+        hitFallthrough = ChildSurfaceAt( parentObj.get(), 11.0, 11.0, &subX, &subY, visible );
+        hitLeaf = ChildSurfaceAt( parentObj.get(), 27.5, 26.5, &leafX, &leafY, visible );
+    } );
+    REQUIRE( rootFromLeaf == parentObj.get() );
+    REQUIRE( inParent );
+    REQUIRE( inAbove );
+    REQUIRE( inSelf );
+    REQUIRE( !inBelow );
+    REQUIRE( !parentInLeaf );
+    REQUIRE( !hitBelow );
+    REQUIRE( hitAbove == aboveObj.get() );
+    REQUIRE( subX == 5.5 );
+    REQUIRE( subY == 5.0 );
+    REQUIRE( !hitFallthrough );
+    REQUIRE( !hitLeaf );
+
+    // Re-linking must find buffered descendants through a bufferless intermediate
+    // while skipping below-parent branches at the root.
+    wl_surface_attach( above, nullptr, 0, 0 );
+    wl_surface_commit( above );
+    wl_subsurface_destroy( subAbove );
+    REQUIRE( test.client.Roundtrip() >= 0 );
+    gamescope::WaylandServer::ChildSurfaceLink detachedLink;
+    test.server.Run( [&] { detachedLink = gamescope::WaylandServer::GetChildSurfaceLink( leafObj.get() ); } );
+    REQUIRE_FALSE( detachedLink.root );
+    REQUIRE( detachedLink.CanKeepTexture( true ) );
+    REQUIRE_FALSE( detachedLink.CanKeepTexture( false ) );
+
+    subAbove = wl_subcompositor_get_subsurface( test.subcompositor, above, parent );
+    wl_surface_commit( parent );
+    REQUIRE( test.client.Roundtrip() >= 0 );
+    bool foundForImport = false;
+    bool foundBelowForImport = false;
+    bool leafVisible = false;
+    auto visitLeaf = [&]( WlSurface *s, i32, i32 ) { leafVisible |= s == leafObj.get(); };
+    test.server.Run( [&]
+    {
+        using namespace gamescope::WaylandServer;
+        ForEachLinkedSubsurface( parentObj.get(), [&]( WlSurface *s )
+        {
+            if ( s == leafObj.get() && s->HasBuffer() )
+                foundForImport = true;
+            if ( s == belowObj.get() )
+                foundBelowForImport = true;
+        } );
+        ForEachChildSurface( parentObj.get(), visitLeaf );
+    } );
+    REQUIRE( foundForImport );
+    REQUIRE_FALSE( foundBelowForImport );
+    REQUIRE_FALSE( leafVisible );
+
+    wl_surface_attach( above, aboveBuf, 0, 0 );
+    wl_surface_commit( above );
+    wl_surface_commit( parent );
+    REQUIRE( test.client.Roundtrip() >= 0 );
+    test.server.Run( [&] { gamescope::WaylandServer::ForEachChildSurface( parentObj.get(), visitLeaf ); } );
+    REQUIRE( leafVisible );
 
     wl_subsurface_destroy( subLeaf );
     wl_subsurface_destroy( subAbove );

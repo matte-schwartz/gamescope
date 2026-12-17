@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <xf86drm.h>
+#include <drm_fourcc.h>
 #include <sys/eventfd.h>
 
 #include <linux/input-event-codes.h>
@@ -18,36 +19,41 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "WaylandServer/LinuxDrmSyncobj.h"
+#include "WaylandServer/SurfaceTree.h"
 #include "WaylandServer/Reshade.h"
 #include "WaylandServer/GamescopeActionBinding.h"
 #include "WaylandServer/GamescopeLimiter.h"
+#include "rendervulkan.hpp"
 #include <Lilypad/Wayland/Utils/WaylandDisplay.h>
+#include <Lilypad/Wayland/Utils/WaylandProtocol.h>
+#include <Lilypad/Wayland/Core/wl_compositor.h>
+#include <Lilypad/Wayland/Core/wl_surface.h>
+#include <Lilypad/Wayland/Core/wl_buffer.h>
+#include <Lilypad/Wayland/Core/wl_shm.h>
+#include <Lilypad/Wayland/Core/wl_subcompositor.h>
+#include <Lilypad/Wayland/Core/wl_output.h>
+#include <Lilypad/Wayland/Core/wl_seat.h>
+#include <Lilypad/Wayland/Core/wl_data_device.h>
+#include <Lilypad/Wayland/LinuxDmabuf/linux_dmabuf_v1.h>
+#include <Lilypad/Wayland/WP/wp_presentation.h>
+#include <Lilypad/Wayland/WP/zwp_relative_pointer_v1.h>
+#include <Lilypad/Wayland/WP/zwp_pointer_constraints_v1.h>
+#include <Lilypad/Wayland/XDG/xdg_shell.h>
+#include <Lilypad/Wayland/WLR/wlr_layer_shell_v1.h>
 
 #include "wlr_begin.hpp"
 #include <wlr/backend.h>
-#include <wlr/backend/headless.h>
 #if HAVE_DRM
 #include <wlr/backend/libinput.h>
 #endif
 #include <wlr/backend/multi.h>
 #include <wlr/interfaces/wlr_keyboard.h>
-#include <wlr/render/wlr_renderer.h>
-#include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_keyboard_group.h>
 #include <wlr/types/wlr_pointer.h>
-#include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_touch.h>
-#include <wlr/types/wlr_drm.h>
 #include <wlr/util/log.h>
 #include <wlr/xwayland/server.h>
-#include <wlr/types/wlr_xdg_shell.h>
-#include <wlr/types/wlr_relative_pointer_v1.h>
-#include <wlr/types/wlr_pointer_constraints_v1.h>
-#include <wlr/types/wlr_layer_shell_v1.h>
-#include <wlr/types/wlr_data_device.h>
-#include <wlr/types/wlr_subcompositor.h>
-#include <wlr/util/region.h>
 #include "wlr_end.hpp"
 
 #include "gamescope-xwayland-protocol.h"
@@ -55,7 +61,6 @@
 #include "gamescope-control-protocol.h"
 #include "gamescope-private-protocol.h"
 #include "gamescope-swapchain-protocol.h"
-#include "presentation-time-protocol.h"
 
 #include "wlserver.hpp"
 #include "hdmi.h"
@@ -80,6 +85,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <list>
 #include <set>
 
@@ -91,16 +97,22 @@ extern gamescope::ConVar<bool> cv_drm_debug_disable_explicit_sync;
 
 //#define GAMESCOPE_SWAPCHAIN_DEBUG
 
-struct wlserver_t wlserver = {
-	.touch_down_ids = {}
-};
+wlserver_t::wlserver_t() = default;
+wlserver_t::~wlserver_t() = default;
 
-struct wlserver_content_override {
-	gamescope_xwayland_server_t *server;
-	struct wlr_surface *surface;
-	uint32_t x11_window;
-	struct wl_listener surface_destroy_listener;
-	struct wl_resource *gamescope_swapchain;
+struct wlserver_t wlserver{};
+
+struct wlserver_content_override final : public lilypad::IWlSurfaceObserver {
+	gamescope_xwayland_server_t *server = nullptr;
+	lilypad::WlSurface *surface = nullptr;
+	uint32_t x11_window = 0;
+	struct wl_resource *gamescope_swapchain = nullptr;
+
+	void OnSurfaceDestroyed( lilypad::WlSurface &surf ) override
+	{
+		if ( server )
+			server->destroy_content_override( this );
+	}
 };
 
 std::mutex g_wlserver_xdg_shell_windows_lock;
@@ -109,19 +121,18 @@ static struct wl_list pending_surfaces = {0};
 
 static std::atomic<bool> g_bShutdownWLServer{ false };
 
-static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info *surf, struct wlr_surface *wlr_surf, bool override );
-wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);
+static void wlserver_x11_surface_info_set_surface( struct wlserver_x11_surface_info *surf, lilypad::WlSurface *surface, bool override );
+static void wlserver_discard_pending_commits( lilypad::WlSurface *surface );
+wlserver_wl_surface_info *get_wl_surface_info( lilypad::WlSurface *surf );
 
 static void wlserver_update_cursor_constraint();
-static void handle_pointer_constraint(struct wl_listener *listener, void *data);
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, bool bWarpToHint = true );
-static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint();
-static void wlserver_refresh_pointer_target();
-static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface );
-static void wlserver_note_press( struct wlr_surface *pSurface );
-static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy );
-struct wlr_surface *wlserver_surface_to_main_surface( struct wlr_surface *pSurface );
-bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press );
+static void wlserver_constrain_cursor( lilypad::PointerConstraintV1 *pNewConstraint, bool bWarpToHint = true );
+static lilypad::PointerConstraintV1 *wlserver_kb_focus_constraint();
+static lilypad::WlSurface *wlserver_find_pointer_overlay( lilypad::WlSurface *pSurface, double *ox = nullptr, double *oy = nullptr );
+static void wlserver_note_press( lilypad::WlSurface *pSurface );
+static void wlserver_update_pointer_focus( lilypad::WlSurface *surface, double sx, double sy );
+lilypad::WlSurface *wlserver_surface_to_main_surface( lilypad::WlSurface *pSurface );
+bool wlserver_process_hotkeys( lilypad::SeatKeyboard *pDeviceKey, struct xkb_state *pXkbState, uint32_t key, bool press );
 
 extern std::atomic<bool> hasRepaint;
 extern std::atomic<bool> hasCursorRepaint;
@@ -150,59 +161,55 @@ static std::shared_ptr<gamescope::PresentTimingRoute> present_timing_route( stru
 	return route != s_PresentTimingRoutes.end() ? route->second : nullptr;
 }
 
-ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
+ResListEntry_t PrepareCommit( lilypad::WlSurface *surf, lilypad::Rc<lilypad::WlBuffer> buf )
 {
 	auto wl_surf = get_wl_surface_info( surf );
 
 	const auto& pFeedback = wlserver_surface_swapchain_feedback(surf);
 
-	bool bExplicitSync = wl_surf->pSyncobjSurface && wl_surf->pSyncobjSurface->HasExplicitSync();
+	std::shared_ptr<gamescope::CAcquireTimelinePoint> pAcquirePoint = buf ? wl_surf->pLastAcquirePoint : nullptr;
+	// A subsurface can be re-linked with its current attachment after all
+	// queued imports and cached textures have been dropped.
+	auto pReleasePoint = surf->HasRole( lilypad::WlSubsurface::k_RoleName )
+		? wl_surf->pCommittedReleasePoint : std::move( wl_surf->pCommittedReleasePoint );
+	if ( buf && !pReleasePoint )
+		pReleasePoint = wl_surf->pLastReleasePoint.lock();
 
-	std::shared_ptr<gamescope::CAcquireTimelinePoint> pAcquirePoint;
-	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
-	if ( bExplicitSync )
+	if ( cv_drm_debug_syncobj_force_wait_on_commit && pAcquirePoint )
 	{
-		pAcquirePoint = wl_surf->pSyncobjSurface->ExtractAcquireTimelinePoint();
-		pReleasePoint = wl_surf->pSyncobjSurface->ExtractReleaseTimelinePoint();
-
-		if ( cv_drm_debug_syncobj_force_wait_on_commit )
-		{
-			if ( !pAcquirePoint->Wait() )
-				wl_log.errorf( "drmSyncobjWait failed!" );
-		}
+		if ( !pAcquirePoint->Wait() )
+			wl_log.errorf( "drmSyncobjWait failed!" );
 	}
-
-	wl_surf->pLastAcquirePoint = pAcquirePoint;
 
 	ResListEntry_t newEntry = ResListEntry_t {
 		surf,
-		buf,
+		std::move( buf ),
 		wlserver_surface_is_async(surf),
 		wlserver_surface_is_fifo(surf),
 		pFeedback,
-		std::move(wl_surf->pending_presentation_feedbacks),
+		surf->TakePresentationFeedbacks(),
 		std::move( wl_surf->present_timing ),
 		std::move( pAcquirePoint ),
 		std::move( pReleasePoint ),
 	};
-	newEntry.damageExtents = *pixman_region32_extents( &surf->buffer_damage );
+	lilypad::Region damage = surf->GetEffectiveBufferDamage();
+	newEntry.damageExtents = damage.GetExtents();
+	newEntry.bufferScale = std::max( surf->GetCurrent().scale, 1 );
 	if ( wl_surf->x11_surface && wl_surf->x11_surface->override_surface && wl_surf->x11_surface->override_surface != surf )
 	{
-		int nDamageRects = 0;
-		pixman_box32_t *pDamageRects = pixman_region32_rectangles( &surf->buffer_damage, &nDamageRects );
-		newEntry.damage.assign( pDamageRects, pDamageRects + nDamageRects );
+		auto rects = damage.GetRectangles();
+		newEntry.damage.assign( rects.begin(), rects.end() );
 	}
 	wl_surf->present_timing = {};
-	wl_surf->pending_presentation_feedbacks.clear();
 	wl_surf->oCurrentPresentMode = std::nullopt;
 	// An untimed commit still advances its swapchain's relative anchor.
 	if ( !newEntry.present_timing.route && !wl_surf->gamescope_swapchains.empty() )
 		newEntry.present_timing.route = present_timing_route( wl_surf->gamescope_swapchains.back() );
 
-	struct wlr_surface *pConstraintSurface = wlserver_surface_to_main_surface( surf );
+	lilypad::WlSurface *pConstraintSurface = wlserver_surface_to_main_surface( surf );
 
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	if ( pConstraint && pConstraint->surface == pConstraintSurface )
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( pConstraint && pConstraint->GetSurface() == pConstraintSurface )
 		wlserver_update_cursor_constraint();
 
 	return newEntry;
@@ -232,68 +239,72 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 
 static void wlserver_place_layer_surface( wlserver_xdg_surface_info *pInfo )
 {
-	struct wlr_layer_surface_v1 *pLayerSurface = pInfo->layer_surface;
+	lilypad::WlrLayerSurfaceV1 *pLayerSurface = pInfo->layer_surface;
 	auto [nSpaceWidth, nSpaceHeight] = wlserver_get_layer_space();
-	const auto &state = pLayerSurface->current;
-	uint32_t uWidth = state.desired_width ? state.desired_width : uint32_t( std::max<int32_t>( nSpaceWidth - state.margin.left - state.margin.right, 1 ) );
-	uint32_t uHeight = state.desired_height ? state.desired_height : uint32_t( std::max<int32_t>( nSpaceHeight - state.margin.top - state.margin.bottom, 1 ) );
+	const auto &state = pLayerSurface->GetCurrent();
+	uint32_t uWidth = state.desiredWidth ? state.desiredWidth
+		: static_cast<uint32_t>( std::max<int64_t>( int64_t( nSpaceWidth ) - state.margin.left - state.margin.right, 1 ) );
+	uint32_t uHeight = state.desiredHeight ? state.desiredHeight
+		: static_cast<uint32_t>( std::max<int64_t>( int64_t( nSpaceHeight ) - state.margin.top - state.margin.bottom, 1 ) );
 	// Unmapping resets the layer surface's configuration.
-	if ( pLayerSurface->initialized && ( pLayerSurface->initial_commit ||
+	if ( pLayerSurface->IsInitialized() && ( pLayerSurface->IsInitialCommit() ||
 		 uWidth != pInfo->uLayerConfiguredWidth || uHeight != pInfo->uLayerConfiguredHeight ) )
 	{
-		wlr_layer_surface_v1_configure( pLayerSurface, uWidth, uHeight );
+		pLayerSurface->Configure( uWidth, uHeight );
 		pInfo->uLayerConfiguredWidth = uWidth;
 		pInfo->uLayerConfiguredHeight = uHeight;
 	}
 
-	auto place = []( bool bStart, bool bEnd, int32_t nSpace, int32_t nSize, int32_t nMarginStart, int32_t nMarginEnd )
+	auto place = []( bool bStart, bool bEnd, int32_t nSpace, int32_t nSize, int32_t nMarginStart, int32_t nMarginEnd ) -> int32_t
 	{
 		if ( bStart && !bEnd )
 			return nMarginStart;
 		if ( bEnd && !bStart )
-			return nSpace - nSize - nMarginEnd;
+			return lilypad::ClampI32( int64_t( nSpace ) - nSize - nMarginEnd );
 		if ( bStart && bEnd )
-			return nMarginStart + ( nSpace - nMarginStart - nMarginEnd - nSize ) / 2;
-		return ( nSpace - nSize ) / 2;
+			return lilypad::ClampI32( int64_t( nMarginStart ) + ( int64_t( nSpace ) - nMarginStart - nMarginEnd - nSize ) / 2 );
+		return lilypad::ClampI32( ( int64_t( nSpace ) - nSize ) / 2 );
 	};
-	pInfo->nLayerX = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-		nSpaceWidth, pLayerSurface->surface->current.width, state.margin.left, state.margin.right );
-	pInfo->nLayerY = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
-		nSpaceHeight, pLayerSurface->surface->current.height, state.margin.top, state.margin.bottom );
+	lilypad::WlSurface *pSurface = pLayerSurface->GetSurface();
+	int32_t nWidth = pSurface ? pSurface->GetWidth() : 0;
+	int32_t nHeight = pSurface ? pSurface->GetHeight() : 0;
+	int32_t nLayerX = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+		nSpaceWidth, nWidth, state.margin.left, state.margin.right );
+	int32_t nLayerY = place( state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, state.anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM,
+		nSpaceHeight, nHeight, state.margin.top, state.margin.bottom );
+	const bool bMovedX = pInfo->nLayerX.exchange( nLayerX ) != nLayerX;
+	const bool bMovedY = pInfo->nLayerY.exchange( nLayerY ) != nLayerY;
+	if ( bMovedX || bMovedY )
+		steamcompmgr_note_child_surface_changed();
 }
 
-void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
-	wlr_surface->current.committed = 0;
-
-	wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(wlr_surface)->x11_surface;
-	wlserver_xdg_surface_info *wlserver_xdg_surface_info = get_wl_surface_info(wlr_surface)->xdg_surface;
+void xwayland_surface_commit( lilypad::WlSurface *surface ) {
+	wlserver_wl_surface_info *wl_info = get_wl_surface_info( surface );
+	wlserver_x11_surface_info *wlserver_x11_surface_info = wl_info ? wl_info->x11_surface : nullptr;
+	wlserver_xdg_surface_info *wlserver_xdg_surface_info = wl_info ? wl_info->xdg_surface : nullptr;
 
 	if ( wlserver_xdg_surface_info )
 	{
-		wlserver_xdg_surface_info->nSurfaceWidth = wlr_surface->current.width;
-		wlserver_xdg_surface_info->nSurfaceHeight = wlr_surface->current.height;
-		wlserver_xdg_surface_info->nBufferWidth = wlr_surface->current.buffer_width;
-		wlserver_xdg_surface_info->nBufferHeight = wlr_surface->current.buffer_height;
+		wlserver_xdg_surface_info->nSurfaceWidth = surface->GetWidth();
+		wlserver_xdg_surface_info->nSurfaceHeight = surface->GetHeight();
+		wlserver_xdg_surface_info->nBufferWidth = surface->GetBufferWidth();
+		wlserver_xdg_surface_info->nBufferHeight = surface->GetBufferHeight();
 
-		if ( struct wlr_layer_surface_v1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
+		if ( lilypad::WlrLayerSurfaceV1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
 			wlserver_place_layer_surface( wlserver_xdg_surface_info );
 
 			uint32_t uInputFocusMode = 0;
-			if ( pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE )
+			if ( pLayerSurface->GetCurrent().keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE )
 				uInputFocusMode = 1;
-			else if ( pLayerSurface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND )
+			else if ( pLayerSurface->GetCurrent().keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND )
 				uInputFocusMode = 2;
 
 			if ( wlserver_xdg_surface_info->uLayerInputFocusMode.exchange( uInputFocusMode ) != uInputFocusMode )
 				MakeFocusDirty();
 			// A later on-demand request needs a new click.
-			if ( uInputFocusMode != 2 && wlserver.clicked_overlay == wlr_surface )
+			if ( uInputFocusMode != 2 && wlserver.clicked_overlay == surface )
 				wlserver.clicked_overlay = nullptr;
-
-			// The input region may have moved under a still cursor.
-			if ( wlserver_is_pointer_overlay( wlr_surface ) )
-				wlserver_refresh_pointer_target();
 		}
 	}
 
@@ -301,24 +312,86 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	// Mutter and Weston have forward progress on the frame callback in this situation,
 	// so let the commit go through. It will be duplication-eliminated later.
 
-	// wlroots doesn't configure xdg surfaces again before a re-map.
-	if ( struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( wlr_surface ) )
+	// Lilypad doesn't configure xdg surfaces again before a re-map.
+	if ( lilypad::XdgSurface *xdg_surface = lilypad::XdgSurface::TryFromSurface( surface ) )
 	{
-		if ( xdg_surface->initial_commit )
-			wlr_xdg_surface_schedule_configure( xdg_surface );
+		if ( xdg_surface->IsInitialCommit() )
+			xdg_surface->ScheduleConfigure();
 	}
 
-	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *) wlr_surface_get_texture( wlr_surface );
-	if ( tex == NULL )
+	const bool bSubsurfacesChanged = surface->DidSubsurfacesChange();
+	auto *popup = lilypad::XdgPopup::TryFromSurface( surface );
+	const bool bMappedPopup = popup && popup->GetBase() && popup->GetBase()->IsMapped();
+	if ( bSubsurfacesChanged )
+		steamcompmgr_note_child_surface_changed();
+	if ( bSubsurfacesChanged || bMappedPopup )
 	{
+		const bool bIncludeBelow = surface->HasRole( lilypad::WlSubsurface::k_RoleName ) ||
+		                           surface->HasSubRole( lilypad::XdgPopup::k_SubRoleName );
+		gamescope::WaylandServer::ForEachLinkedSubsurface( surface, []( lilypad::WlSurface *child )
+		{
+			lilypad::Rc<lilypad::WlBuffer> childBuf = child->GetCurrent().buffer;
+			auto *childInfo = get_wl_surface_info( child );
+			// A roleless surface moved its release point into g_PendingCommits before becoming a subsurface.
+			if ( childInfo && !childInfo->pCommittedReleasePoint )
+				childInfo->pCommittedReleasePoint = childInfo->pLastReleasePoint.lock();
+			wlserver_discard_pending_commits( child );
+			if ( !childBuf || steamcompmgr_has_child_surface_texture( child ) )
+				return;
+			// Re-linked child still holds its buffer after unmap cleared its cached texture.
+			const uint64_t serial = child->GetBufferSerial();
+			bool queued = false;
+			{
+				std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
+				queued = std::ranges::any_of( wlserver.non_toplevel_commit_queue, [&]( const ResListEntry_t &e )
+				{
+					return e.surf == child && e.bufferSerial == serial;
+				} );
+				if ( !queued )
+				{
+					ResListEntry_t childEntry = {};
+					childEntry.surf = child;
+					childEntry.buf = std::move( childBuf );
+					childEntry.bufferSerial = serial;
+					if ( childInfo )
+					{
+						childEntry.pAcquirePoint = childInfo->pLastAcquirePoint;
+						childEntry.pReleasePoint = childInfo->pCommittedReleasePoint;
+					}
+					wlserver.non_toplevel_commit_queue.push_back( std::move( childEntry ) );
+				}
+			}
+			if ( !queued )
+				nudge_steamcompmgr();
+		}, bIncludeBelow );
+	}
+
+	// The overlay or its popups/subsurfaces may have mapped, moved, or unmapped under a still cursor.
+	if ( wlserver_find_pointer_overlay( surface ) ||
+	     ( bSubsurfacesChanged && surface == wlserver.mouse_focus_surface ) ||
+	     ( surface != wlserver.mouse_focus_surface && gamescope::WaylandServer::SurfaceInSubtree( surface, wlserver.mouse_focus_surface ) ) )
+		wlserver_refresh_pointer_target();
+
+	lilypad::Rc<lilypad::WlBuffer> buf = surface->GetCurrent().buffer;
+	if ( !buf )
+	{
+		if ( wl_info )
+		{
+			wl_info->pCommittedReleasePoint.reset();
+			wl_info->pLastAcquirePoint.reset();
+			wl_info->pLastReleasePoint.reset();
+		}
+		wlserver_discard_pending_commits( surface );
+		steamcompmgr_clear_child_surface_texture( surface );
 		return;
 	}
 
-	struct wlr_buffer *buf = wlr_buffer_lock( tex->buf );
+	if ( surface->HasRole( lilypad::WlSubsurface::k_RoleName ) )
+		wlserver_discard_pending_commits( surface );
 
-	gpuvis_trace_printf( "xwayland_surface_commit wlr_surface %p", wlr_surface );
+	gpuvis_trace_printf( "xwayland_surface_commit wl_surface %p", surface );
 
-	ResListEntry_t entry = PrepareCommit( wlr_surface, buf );
+	ResListEntry_t entry = PrepareCommit( surface, std::move( buf ) );
 
 	if (wlserver_x11_surface_info)
 	{
@@ -327,22 +400,27 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	}
 	else if (wlserver_xdg_surface_info)
 	{
+		entry.win_seq = wlserver_xdg_surface_info->win ? wlserver_xdg_surface_info->win->seq : 0;
 		wlserver_xdg_commit( std::move( entry ) );
 	}
-	else if ( wlr_subsurface_try_from_wlr_surface( wlr_surface ) ||
-	          wlr_xdg_surface_try_from_wlr_surface( wlr_surface ) )
+	else if ( surface->HasRole( lilypad::WlSubsurface::k_RoleName ) ||
+	          lilypad::XdgSurface::TryFromSurface( surface ) )
 	{
-		// Popups and subsurfaces need to import their buffer before the surface tree
-		// can be painted. Save the commit in the queue for doing this later.
+		entry.bufferSerial = surface->GetBufferSerial();
 		{
 			std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
 			wlserver.non_toplevel_commit_queue.push_back( std::move( entry ) );
 		}
 		nudge_steamcompmgr();
 	}
-	else
+	else if ( !surface->HasRole() )
 	{
 		g_PendingCommits.emplace_back( std::move( entry ) );
+	}
+	else
+	{
+		wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+		wlserver_present_timing_discard( entry.present_timing );
 	}
 }
 
@@ -371,11 +449,52 @@ static void bump_input_counter()
 static void wlserver_handle_modifiers(struct wl_listener *listener, void *data)
 {
 	struct wlr_keyboard *keyboard = &wlserver.keyboard_group->keyboard;
+	lilypad::KeyboardModifiers mods = {
+		.depressed = keyboard->modifiers.depressed,
+		.latched = keyboard->modifiers.latched,
+		.locked = keyboard->modifiers.locked,
+		.group = keyboard->modifiers.group,
+	};
 
-	wlr_seat_set_keyboard( wlserver.wlr.seat, keyboard );
-	wlr_seat_keyboard_notify_modifiers( wlserver.wlr.seat, &keyboard->modifiers );
+	wlserver.group_keyboard->SetModifiers( mods );
+	wlserver.seat->SetKeyboard( wlserver.group_keyboard.get() );
+	wlserver.seat->KeyboardSendModifiers( mods );
 
 	bump_input_counter();
+}
+
+static void wlserver_sync_keyboard_group_state( struct wl_array *keys, bool pressed )
+{
+	if ( !wlserver.group_keyboard || !wlserver.keyboard_group )
+		return;
+
+	for ( uint32_t keycode : std::span<const uint32_t>{ static_cast<const uint32_t *>( keys->data ), keys->size / sizeof( uint32_t ) } )
+	{
+		if ( !pressed )
+			wlserver.mapPressedHotkeyKeys.erase( { wlserver.group_keyboard.get(), keycode + 8 } );
+		wlserver.group_keyboard->SetKeyPressed( keycode, pressed );
+	}
+
+	struct wlr_keyboard *keyboard = &wlserver.keyboard_group->keyboard;
+	lilypad::KeyboardModifiers mods = {
+		.depressed = keyboard->modifiers.depressed,
+		.latched = keyboard->modifiers.latched,
+		.locked = keyboard->modifiers.locked,
+		.group = keyboard->modifiers.group,
+	};
+	wlserver.group_keyboard->SetModifiers( mods );
+	if ( wlserver.seat && wlserver.seat->GetKeyboard() == wlserver.group_keyboard.get() )
+		wlserver.seat->KeyboardSendModifiers( mods );
+}
+
+static void wlserver_handle_keyboard_group_enter( struct wl_listener *, void *data )
+{
+	wlserver_sync_keyboard_group_state( static_cast<struct wl_array *>( data ), true );
+}
+
+static void wlserver_handle_keyboard_group_leave( struct wl_listener *, void *data )
+{
+	wlserver_sync_keyboard_group_state( static_cast<struct wl_array *>( data ), false );
 }
 
 static void wlserver_handle_key(struct wl_listener *listener, void *data)
@@ -404,26 +523,31 @@ static void wlserver_handle_key(struct wl_listener *listener, void *data)
 	if ( ( event->state == WL_KEYBOARD_KEY_STATE_PRESSED || event->state == WL_KEYBOARD_KEY_STATE_RELEASED ) && forbidden_key )
 	{
 		// Always send volume+/- to root server only, to avoid it reaching the game.
-		struct wlr_surface *old_kb_surf = wlserver.kb_focus_surface;
-		struct wlr_surface *new_kb_surf = steamcompmgr_get_server_input_surface( 0 );
+		lilypad::WlSurface *old_kb_surf = wlserver.kb_focus_surface;
+		lilypad::WlSurface *new_kb_surf = steamcompmgr_get_server_input_surface( 0 );
 		if ( new_kb_surf )
 		{
 			// This key skips hotkey processing, so drop any press we
 			// recorded for it or the stale sym would wedge every binding.
-			wlserver.mapPressedHotkeyKeys.erase( { keyboard, keycode } );
+			wlserver.mapPressedHotkeyKeys.erase( { wlserver.group_keyboard.get(), keycode } );
 
 			wlserver_keyboardfocus( new_kb_surf, false );
-			wlr_seat_set_keyboard( wlserver.wlr.seat, keyboard );
-			wlr_seat_keyboard_notify_key( wlserver.wlr.seat, event->time_msec, event->keycode, event->state );
+			wlserver.seat->SetKeyboard( wlserver.group_keyboard.get() );
+			wlserver.seat->KeyboardKey( event->time_msec, event->keycode, event->state == WL_KEYBOARD_KEY_STATE_PRESSED );
+			wlserver.group_keyboard->SetKeyPressed( event->keycode, false );
 			wlserver_keyboardfocus( old_kb_surf, false );
 			return;
 		}
 	}
 	
-	if ( !wlserver_process_hotkeys( keyboard, event->keycode, event->state == WL_KEYBOARD_KEY_STATE_PRESSED ) )
+	if ( !wlserver_process_hotkeys( wlserver.group_keyboard.get(), keyboard->xkb_state, event->keycode, event->state == WL_KEYBOARD_KEY_STATE_PRESSED ) )
 	{
-		wlr_seat_set_keyboard( wlserver.wlr.seat, keyboard );
-		wlr_seat_keyboard_notify_key( wlserver.wlr.seat, event->time_msec, event->keycode, event->state );
+		wlserver.seat->SetKeyboard( wlserver.group_keyboard.get() );
+		wlserver.seat->KeyboardKey( event->time_msec, event->keycode, event->state == WL_KEYBOARD_KEY_STATE_PRESSED );
+	}
+	else if ( event->state != WL_KEYBOARD_KEY_STATE_PRESSED )
+	{
+		wlserver.group_keyboard->SetKeyPressed( event->keycode, false );
 	}
 
 	bump_input_counter();
@@ -433,7 +557,8 @@ static void wlserver_perform_rel_pointer_motion(double unaccel_dx, double unacce
 {
 	assert( wlserver_is_command_thread() );
 
-	wlr_relative_pointer_manager_v1_send_relative_motion( wlserver.relative_pointer_manager, wlserver.wlr.seat, 0, unaccel_dx, unaccel_dy, unaccel_dx, unaccel_dy );
+	if ( wlserver.relative_pointer_manager )
+		wlserver.relative_pointer_manager->SendRelativeMotion( wlserver.seat.get(), 0, unaccel_dx, unaccel_dy, unaccel_dx, unaccel_dy );
 }
 
 static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *data)
@@ -461,16 +586,15 @@ void wlserver_open_steam_menu( bool qam )
 }
 
 static void wlserver_drag_anchor_release();
-static void wlserver_drag_anchor_forget( struct wlr_surface *surface );
+static void wlserver_drag_anchor_forget( lilypad::WlSurface *surface );
 
 static void wlserver_handle_pointer_button(struct wl_listener *listener, void *data)
 {
-	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, button );
 	struct wlr_pointer_button_event *event = (struct wlr_pointer_button_event *) data;
 
 	if ( event->state == WL_POINTER_BUTTON_STATE_PRESSED )
-		wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
-	wlr_seat_pointer_notify_button( wlserver.wlr.seat, event->time_msec, event->button, event->state );
+		wlserver_note_press( wlserver.seat->GetPointerFocus() );
+	wlserver.seat->PointerButton( event->time_msec, event->button, event->state == WL_POINTER_BUTTON_STATE_PRESSED );
 	wlserver_drag_anchor_release();
 	if ( event->state == WL_POINTER_BUTTON_STATE_RELEASED )
 		wlserver_refresh_pointer_target();
@@ -478,15 +602,19 @@ static void wlserver_handle_pointer_button(struct wl_listener *listener, void *d
 
 static void wlserver_handle_pointer_axis(struct wl_listener *listener, void *data)
 {
-	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, axis );
 	struct wlr_pointer_axis_event *event = (struct wlr_pointer_axis_event *) data;
 
-	wlr_seat_pointer_notify_axis( wlserver.wlr.seat, event->time_msec, event->orientation, event->delta, event->delta_discrete, event->source, event->relative_direction );
+	wlserver.seat->PointerAxis( event->time_msec,
+		static_cast<wl_pointer_axis>( event->orientation ),
+		event->delta,
+		event->delta_discrete,
+		static_cast<wl_pointer_axis_source>( event->source ),
+		static_cast<wl_pointer_axis_relative_direction>( event->relative_direction ) );
 }
 
 static void wlserver_handle_pointer_frame(struct wl_listener *listener, void *data)
 {
-	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+	wlserver.seat->PointerFrame();
 
 	bump_input_counter();
 }
@@ -695,35 +823,199 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
 
 static struct wl_listener new_input_listener = { .notify = wlserver_new_input };
 
-wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf)
+wlserver_wl_surface_info *get_wl_surface_info( lilypad::WlSurface *surf )
 {
-	if (!wlr_surf)
-		return NULL;
-	return reinterpret_cast<wlserver_wl_surface_info *>(wlr_surf->data);
+	if ( !surf )
+		return nullptr;
+	return static_cast<wlserver_wl_surface_info *>( surf->GetUserData() );
 }
 
-static void handle_wl_surface_commit( struct wl_listener *l, void *data )
-{
-	wlserver_wl_surface_info *surf = wl_container_of( l, surf, commit );
-	xwayland_surface_commit(surf->wlr);
-}
+static void handle_wl_surface_destroy( lilypad::WlSurface *surface );
+static void xdg_toplevel_apply_state( lilypad::XdgToplevel *toplevel );
+static void waylandy_surface_destroy( wlserver_xdg_surface_info *info );
 
-static void xdg_toplevel_remove_listeners( wlserver_xdg_surface_info *info )
+struct SyncobjCommitState final : public lilypad::WlSurfaceCommitState
 {
-	if ( !info->bToplevelListeners )
-		return;
+	std::shared_ptr<gamescope::CAcquireTimelinePoint> pAcquirePoint;
+	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
+	const void *GetKey() const override
+	{
+		static constexpr char k_Key = 0;
+		return &k_Key;
+	}
 
-	wl_list_remove( &info->request_maximize.link );
-	wl_list_remove( &info->request_fullscreen.link );
-	info->bToplevelListeners = false;
-}
+	void MergeFrom( lilypad::WlSurfaceCommitState *newerBase, bool newBuffer ) override
+	{
+		if ( !newBuffer )
+			return;
+
+		auto *newer = static_cast<SyncobjCommitState *>( newerBase );
+		pAcquirePoint = newer ? std::move( newer->pAcquirePoint ) : nullptr;
+		pReleasePoint = newer ? std::move( newer->pReleasePoint ) : nullptr;
+	}
+
+	void Apply( lilypad::WlSurface &surface ) override
+	{
+		if ( auto *info = get_wl_surface_info( &surface ) )
+		{
+			info->pLastAcquirePoint = std::move( pAcquirePoint );
+			info->pCommittedReleasePoint = std::move( pReleasePoint );
+			info->pLastReleasePoint = info->pCommittedReleasePoint;
+		}
+	}
+};
+
+struct WlserverSurfaceObserver final : public lilypad::IWlSurfaceObserver
+{
+	bool ValidateCommit( lilypad::WlSurface &surf, lilypad::WlBuffer *buffer ) override
+	{
+		auto *info = get_wl_surface_info( &surf );
+		return !info || !info->pSyncobjSurface || info->pSyncobjSurface->ValidateCommit( buffer );
+	}
+
+	void OnTakePending( lilypad::WlSurface &surf, lilypad::WlSurfacePendingState &commit ) override
+	{
+		if ( !commit.newBuffer )
+			return;
+
+		auto *info = get_wl_surface_info( &surf );
+		if ( !info )
+			return;
+		if ( info->pSyncobjSurface )
+			info->bEverHadSyncobj = true;
+		if ( !info->bEverHadSyncobj )
+			return;
+
+		auto state = std::make_unique<SyncobjCommitState>();
+		if ( info->pSyncobjSurface )
+		{
+			state->pAcquirePoint = info->pSyncobjSurface->TakeAcquireTimelinePoint();
+			state->pReleasePoint = info->pSyncobjSurface->TakeReleaseTimelinePoint();
+		}
+		commit.commitStates.push_back( std::move( state ) );
+	}
+
+	void OnCommit( lilypad::WlSurface &surf ) override
+	{
+		xwayland_surface_commit( &surf );
+	}
+
+	void OnUnmapped( lilypad::WlSurface &surf ) override
+	{
+		steamcompmgr_unmap_child_surfaces( &surf );
+		if ( wlserver.seat && ( gamescope::WaylandServer::SurfaceInSubtree( wlserver.seat->GetPointerFocus(), &surf ) || !wlserver.pointer_overlays.empty() ) )
+			wlserver_refresh_pointer_target();
+	}
+
+	void OnSurfaceDestroyed( lilypad::WlSurface &surf ) override
+	{
+		handle_wl_surface_destroy( &surf );
+	}
+};
+
+static WlserverSurfaceObserver s_SurfaceObserver;
+
+struct WlserverXdgSurfaceCallbacks final
+	: public lilypad::IXdgSurfaceObserver
+	, public lilypad::IXdgToplevelObserver
+	, public lilypad::IWlrLayerSurfaceV1Observer
+{
+	wlserver_xdg_surface_info *info = nullptr;
+	lilypad::XdgSurface *xdgSurface = nullptr;
+	lilypad::XdgToplevel *toplevel = nullptr;
+	lilypad::WlrLayerSurfaceV1 *layerSurface = nullptr;
+
+	~WlserverXdgSurfaceCallbacks()
+	{
+		if ( toplevel )
+			toplevel->RemoveObserver( this );
+		if ( xdgSurface )
+			xdgSurface->RemoveObserver( this );
+		if ( layerSurface )
+			layerSurface->RemoveObserver( this );
+		if ( info && info->callbacks == this )
+			info->callbacks = nullptr;
+	}
+
+	void HandleMap()
+	{
+		if ( !info )
+			return;
+		info->mapped = true;
+		wlserver.xdg_dirty = true;
+	}
+
+	void HandleUnmap()
+	{
+		if ( !info )
+			return;
+		info->mapped = false;
+		wlserver.xdg_dirty = true;
+
+		lilypad::WlSurface *pSurface = info->main_surface;
+		if ( pSurface && pSurface == wlserver.kb_focus_surface )
+		{
+			wlserver.seat->KeyboardClearFocus();
+			wlserver.kb_focus_surface = nullptr;
+			wlserver_constrain_cursor( nullptr );
+		}
+		if ( pSurface && pSurface == wlserver.mouse_focus_surface )
+		{
+			wlserver.mouse_focus_surface = nullptr;
+			if ( gamescope::WaylandServer::SurfaceInSubtree( wlserver.seat->GetPointerFocus(), pSurface ) )
+				wlserver.seat->PointerClearFocus();
+		}
+		if ( pSurface && pSurface == wlserver.clicked_overlay )
+			wlserver.clicked_overlay = nullptr;
+		if ( pSurface && std::erase( wlserver.pointer_overlays, pSurface ) )
+			wlserver_refresh_pointer_target();
+	}
+
+	void HandleDestroy()
+	{
+		if ( info )
+			waylandy_surface_destroy( info );
+	}
+
+	void OnMap( lilypad::XdgSurface & ) override { HandleMap(); }
+	void OnUnmap( lilypad::XdgSurface & ) override { HandleUnmap(); }
+	void OnDestroy( lilypad::XdgSurface & ) override { HandleDestroy(); }
+
+	void OnRequestMaximize( lilypad::XdgToplevel &t ) override
+	{
+		xdg_toplevel_apply_state( &t );
+	}
+
+	void OnRequestFullscreen( lilypad::XdgToplevel &t ) override
+	{
+		xdg_toplevel_apply_state( &t );
+	}
+
+	void OnDestroy( lilypad::XdgToplevel &t ) override
+	{
+		if ( toplevel == &t )
+			HandleDestroy();
+	}
+
+	void OnMap( lilypad::WlrLayerSurfaceV1 & ) override { HandleMap(); }
+	void OnUnmap( lilypad::WlrLayerSurfaceV1 & ) override { HandleUnmap(); }
+	void OnDestroy( lilypad::WlrLayerSurfaceV1 & ) override { HandleDestroy(); }
+};
 
 static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *info )
 {
+	steamcompmgr_win_t *pWin = info->win;
+	// Keep info alive across erase since it is embedded in *pWin.
+	std::shared_ptr<steamcompmgr_win_t> pHeldWin;
 	{
 		std::unique_lock lock( g_wlserver_xdg_shell_windows_lock );
-		std::erase_if( wlserver.xdg_wins,
-			[=]( auto win ) { return win.get() == info->win; } );
+		auto it = std::find_if( wlserver.xdg_wins.begin(), wlserver.xdg_wins.end(),
+			[pWin]( const auto &win ) { return win.get() == pWin; } );
+		if ( it != wlserver.xdg_wins.end() )
+		{
+			pHeldWin = std::move( *it );
+			wlserver.xdg_wins.erase( it );
+		}
 	}
 	wlserver.xdg_dirty = true;
 	info->win = nullptr;
@@ -733,15 +1025,35 @@ static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *
 	info->layer_surface = nullptr;
 	info->mapped = false;
 
-	wl_list_remove( &info->map.link );
-	wl_list_remove( &info->unmap.link );
-	wl_list_remove( &info->destroy.link );
-	xdg_toplevel_remove_listeners( info );
+	delete info->callbacks;
 }
 
-static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
+static void wlserver_discard_pending_commits( lilypad::WlSurface *surface )
 {
-	wlserver_wl_surface_info *surf = wl_container_of( l, surf, destroy );
+	for (auto it = g_PendingCommits.begin(); it != g_PendingCommits.end();)
+	{
+		if (it->surf == surface)
+		{
+			ResListEntry_t pending = std::move( *it );
+
+			wlserver_present_timing_discard( pending.present_timing );
+			wlserver_presentation_feedback_discard( pending.presentation_feedbacks );
+
+			it = g_PendingCommits.erase(it);
+		}
+		else
+		{
+			it++;
+		}
+	}
+}
+
+static void handle_wl_surface_destroy( lilypad::WlSurface *surface )
+{
+	wlserver_wl_surface_info *surf = get_wl_surface_info( surface );
+	if ( !surf )
+		return;
+
 	if (surf->x11_surface)
 	{
 		wlserver_x11_surface_info *x11_surface = surf->x11_surface;
@@ -765,8 +1077,8 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 	{
 		std::lock_guard<std::mutex> lock( wlserver.non_toplevel_commit_lock );
 		std::erase_if( wlserver.non_toplevel_commit_queue,
-			[surf = surf->wlr, &discarded_commits]( auto &entry ) {
-				if ( entry.surf != surf )
+			[surface, &discarded_commits]( auto &entry ) {
+				if ( entry.surf != surface )
 					return false;
 				discarded_commits.push_back( std::move( entry ) );
 				return true;
@@ -774,60 +1086,27 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 	}
 	for ( auto &entry : discarded_commits )
 	{
+		wlserver_present_timing_discard( entry.present_timing );
 		wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-		if ( entry.buf )
-			wlr_buffer_unlock( entry.buf );
 	}
 
-	{
-		std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
-		for ( auto it = deferred.begin(); it != deferred.end(); )
-		{
-			if ( it->surf != surf->wlr )
-			{
-				++it;
-				continue;
-			}
-
-			wlserver_presentation_feedback_discard( it->presentation_feedbacks );
-			it = deferred.erase( it );
-		}
-	}
-
-	if ( surf->wlr == wlserver.mouse_focus_surface )
+	if ( surface == wlserver.mouse_focus_surface )
 		wlserver.mouse_focus_surface = nullptr;
 
-	wlserver_drag_anchor_forget( surf->wlr );
+	wlserver_drag_anchor_forget( surface );
 
-	if ( surf->wlr == wlserver.kb_focus_surface )
+	if ( surface == wlserver.kb_focus_surface )
 		wlserver.kb_focus_surface = nullptr;
 
-	wlserver.current_dropdown_surfaces.erase( surf->wlr );
-	if ( std::erase( wlserver.pointer_overlays, surf->wlr ) )
+	wlserver.current_dropdown_surfaces.erase( surface );
+	if ( std::erase( wlserver.pointer_overlays, surface ) || !wlserver.pointer_overlays.empty() )
 		wlserver_refresh_pointer_target();
-	if ( wlserver.clicked_overlay == surf->wlr )
+	if ( wlserver.clicked_overlay == surface )
 		wlserver.clicked_overlay = nullptr;
 
-	for (auto it = g_PendingCommits.begin(); it != g_PendingCommits.end();)
-	{
-		if (it->surf == surf->wlr)
-		{
-			ResListEntry_t pending = std::move( *it );
+	steamcompmgr_clear_child_surface_texture( surface );
+	wlserver_discard_pending_commits( surface );
 
-			wlserver_present_timing_discard( pending.present_timing );
-			wlserver_presentation_feedback_discard( pending.presentation_feedbacks );
-
-			// We owned the buffer lock, so unlock it here.
-			wlr_buffer_unlock(pending.buf);
-			it = g_PendingCommits.erase(it);
-		}
-		else
-		{
-			it++;
-		}
-	}
-
-	wlserver_presentation_feedback_discard( surf->pending_presentation_feedbacks );
 	wlserver_present_timing_discard( surf->present_timing );
 
 	if ( surf->pSyncobjSurface )
@@ -836,46 +1115,49 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 		assert( surf->pSyncobjSurface == nullptr );
 	}
 
-	surf->wlr->data = nullptr;
+	surface->SetUserData( nullptr );
 
 	for ( wl_resource *pSwapchain : surf->gamescope_swapchains )
 	{
 		wl_resource_set_user_data( pSwapchain, nullptr );
 	}
 
-	wl_list_remove( &surf->commit.link );
-	wl_list_remove( &surf->destroy.link );
+	surface->RemoveObserver( &s_SurfaceObserver );
 
 	delete surf;
 }
 
-static void wlserver_new_surface(struct wl_listener *l, void *data)
+static void wlserver_new_surface( lilypad::WlSurface &surface )
 {
-	struct wlr_surface *wlr_surf = (struct wlr_surface *)data;
-	uint32_t id = wl_resource_get_id(wlr_surf->resource);
+	uint32_t id = wl_resource_get_id( surface.GetResource() );
 
 	wlserver_wl_surface_info *wl_surface_info = new wlserver_wl_surface_info;
-	wl_surface_info->wlr = wlr_surf;
+	wl_surface_info->surface = &surface;
 
-	wl_surface_info->destroy.notify = handle_wl_surface_destroy;
-	wl_signal_add( &wlr_surf->events.destroy, &wl_surface_info->destroy );
+	surface.AddObserver( &s_SurfaceObserver );
 
-	wl_surface_info->commit.notify = handle_wl_surface_commit;
-	wl_signal_add( &wlr_surf->events.commit, &wl_surface_info->commit );
-
-	wlr_surf->data = wl_surface_info;
+	surface.SetUserData( wl_surface_info );
 
 	struct wlserver_x11_surface_info *s, *tmp;
 	wl_list_for_each_safe(s, tmp, &pending_surfaces, pending_link)
 	{
-		if (s->wl_id == id && s->main_surface == nullptr)
+		if ( s->wl_id == id && s->main_surface == nullptr &&
+		     s->xwayland_server && s->xwayland_server->get_client() == surface.GetClient() )
 		{
-			wlserver_x11_surface_info_set_wlr( s, wlr_surf, false );
+			wlserver_x11_surface_info_set_surface( s, &surface, false );
 		}
 	}
 }
 
-static struct wl_listener new_surface_listener = { .notify = wlserver_new_surface };
+struct WlserverCompositorObserver final : public lilypad::ICompositorObserver
+{
+	void OnNewSurface( lilypad::WlSurface &surface ) override
+	{
+		wlserver_new_surface( surface );
+	}
+};
+
+static WlserverCompositorObserver s_CompositorObserver;
 
 void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_content_override *co )
 {
@@ -884,6 +1166,7 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_cont
 #endif
 	if ( co->surface )
 	{
+		co->surface->RemoveObserver( co );
 		wlserver_wl_surface_info *wl_surface_info = get_wl_surface_info( co->surface );
 		if ( wl_surface_info )
 		{
@@ -902,11 +1185,10 @@ void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_cont
 	{
 		gamescope_swapchain_send_retired(co->gamescope_swapchain);
 	}
-	wl_list_remove( &co->surface_destroy_listener.link );
 	content_overrides.erase( co->x11_window );
-	free( co );
+	delete co;
 }
-void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_x11_surface_info *x11_surface, struct wlr_surface *surf )
+void gamescope_xwayland_server_t::destroy_content_override( struct wlserver_x11_surface_info *x11_surface, lilypad::WlSurface *surf )
 {
 #ifdef GAMESCOPE_SWAPCHAIN_DEBUG
 	wl_log.infof( "destroy_content_override LOOKUP: x11_surface: %p x11_window: 0x%x surf: %p", x11_surface, x11_surface->x11_id, surf );
@@ -945,17 +1227,9 @@ void gamescope_xwayland_server_t::clear_content_override_swapchain( struct wl_re
 	}
 }
 
-static void content_override_handle_surface_destroy( struct wl_listener *listener, void *data )
-{
-	struct wlserver_content_override *co = wl_container_of( listener, co, surface_destroy_listener );
-	gamescope_xwayland_server_t *server = co->server;
-	assert( server );
-	server->destroy_content_override( co );
-}
-
 static void gamescope_swapchain_destroy_co( struct wl_resource *resource );
 
-void gamescope_xwayland_server_t::handle_override_window_content( struct wl_client *client, struct wl_resource *gamescope_swapchain_resource, struct wlr_surface *surface, uint32_t x11_window )
+void gamescope_xwayland_server_t::handle_override_window_content( struct wl_client *client, struct wl_resource *gamescope_swapchain_resource, lilypad::WlSurface *surface, uint32_t x11_window )
 {
 	x11_window = x11_find_toplevel_for_xid( this->ctx->dpy, x11_window );
 
@@ -982,13 +1256,12 @@ void gamescope_xwayland_server_t::handle_override_window_content( struct wl_clie
 		gamescope_swapchain_destroy_co( gamescope_swapchain_resource );
 	}
 
-	struct wlserver_content_override *co = (struct wlserver_content_override *)calloc(1, sizeof(*co));
+	struct wlserver_content_override *co = new wlserver_content_override;
 	co->server = this;
 	co->surface = surface;
 	co->x11_window = x11_window;
 	co->gamescope_swapchain = gamescope_swapchain_resource;
-	co->surface_destroy_listener.notify = content_override_handle_surface_destroy;
-	wl_signal_add( &surface->events.destroy, &co->surface_destroy_listener );
+	surface->AddObserver( co );
 	content_overrides[ x11_window ] = co;
 
 #ifdef GAMESCOPE_SWAPCHAIN_DEBUG
@@ -996,29 +1269,7 @@ void gamescope_xwayland_server_t::handle_override_window_content( struct wl_clie
 #endif
 
 	if ( x11_surface )
-		wlserver_x11_surface_info_set_wlr( x11_surface, surface, true );
-
-    if ( x11_surface )
-    {
-        for (auto it = g_PendingCommits.begin(); it != g_PendingCommits.end();)
-        {
-            if (it->surf == surface)
-            {
-				ResListEntry_t pending = std::move( *it );
-
-                // Still have the buffer lock from before...
-                assert(x11_surface);
-                assert(x11_surface->xwayland_server);
-                x11_surface->xwayland_server->wayland_commit( std::move( pending ) );
-
-                it = g_PendingCommits.erase(it);
-            }
-            else
-            {
-                it++;
-            }
-        }
-    }
+		wlserver_x11_surface_info_set_surface( x11_surface, surface, true );
 }
 
 struct wl_client *gamescope_xwayland_server_t::get_client()
@@ -1029,14 +1280,9 @@ struct wl_client *gamescope_xwayland_server_t::get_client()
 	return xwayland_server->client;
 }
 
-struct wlr_output *gamescope_xwayland_server_t::get_output()
+lilypad::WaylandOutput *gamescope_xwayland_server_t::get_output()
 {
-	return output;
-}
-
-struct wlr_output_state *gamescope_xwayland_server_t::get_output_state()
-{
-	return output_state;
+	return output.get();
 }
 
 
@@ -1059,7 +1305,9 @@ static void gamescope_xwayland_handle_override_window_content( struct wl_client 
 	// So... Just assume it comes from server 0 for now.
 	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( 0 );
 	assert( server );
-	struct wlr_surface *surface = wlr_surface_from_resource( surface_resource );
+	lilypad::WlSurface *surface = lilypad::WlSurface::TryFromResource( surface_resource );
+	if ( !surface )
+		return;
 	server->handle_override_window_content(client, nullptr, surface, x11_window);
 }
 
@@ -1110,7 +1358,7 @@ static void gamescope_swapchain_destroy_co( struct wl_resource *resource )
 #ifdef GAMESCOPE_SWAPCHAIN_DEBUG
 			wl_log.infof( "gamescope_swapchain_destroy_co swapchain: %p GOT X11 SURFACE", resource );
 #endif
-			x11_surface->xwayland_server->destroy_content_override( x11_surface, wl_surface_info->wlr );
+			x11_surface->xwayland_server->destroy_content_override( x11_surface, wl_surface_info->surface );
 		}
 	}
 }
@@ -1153,10 +1401,13 @@ static void gamescope_swapchain_destroy( struct wl_client *client, struct wl_res
 static void gamescope_swapchain_override_window_content( struct wl_client *client, struct wl_resource *resource, uint32_t server_id, uint32_t x11_window )
 {
 	wlserver_wl_surface_info *wl_surface_info = (wlserver_wl_surface_info *)wl_resource_get_user_data( resource );
+	if ( !wl_surface_info || !wl_surface_info->surface )
+		return;
 
 	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( server_id );
-	assert( server );
-	server->handle_override_window_content(client, resource, wl_surface_info->wlr, x11_window);
+	if ( !server )
+		return;
+	server->handle_override_window_content(client, resource, wl_surface_info->surface, x11_window);
 }
 
 static void gamescope_swapchain_swapchain_feedback( struct wl_client *client, struct wl_resource *resource,
@@ -1312,8 +1563,7 @@ static void gamescope_swapchain_factory_v2_destroy( struct wl_client *client, st
 
 static void create_gamescope_swapchain( struct wl_client *client, struct wl_resource *resource, struct wl_resource *surface_resource, uint32_t id, bool timing_events )
 {
-	struct wlr_surface *surface = wlr_surface_from_resource( surface_resource );
-
+	lilypad::WlSurface *surface = lilypad::WlSurface::TryFromResource( surface_resource );
 	wlserver_wl_surface_info *wl_surface_info = get_wl_surface_info(surface);
 
 	struct wl_resource *gamescope_swapchain_resource
@@ -1774,89 +2024,20 @@ static void create_reshade()
 // presentation-time
 ////////////////////////
 
-static void presentation_time_destroy( struct wl_client *client, struct wl_resource *resource )
-{
-	wl_resource_destroy( resource );
-}
-
-static void presentation_feedback_handle_resource_destroy( struct wl_resource *resource )
-{
-	auto *owner = static_cast<wlserver_presentation_feedback_ref *>( wl_resource_get_user_data( resource ) );
-	(*owner)->resource = nullptr;
-	delete owner;
-}
-
-static void presentation_time_feedback( struct wl_client *client, struct wl_resource *resource, struct wl_resource *surface_resource, uint32_t id )
-{
-	struct wlr_surface *surface = wlr_surface_from_resource( surface_resource );
-
-	wlserver_wl_surface_info *wl_surface_info = get_wl_surface_info(surface);
-
-	auto feedback = std::make_shared<wlserver_presentation_feedback>();
-	feedback->resource = wl_resource_create( client, &wp_presentation_feedback_interface, wl_resource_get_version( resource ), id );
-	// The resource holds its own reference so the destructor can null a handle no commit cites.
-	wl_resource_set_implementation( feedback->resource, NULL, new wlserver_presentation_feedback_ref( feedback ), presentation_feedback_handle_resource_destroy );
-
-	wl_surface_info->pending_presentation_feedbacks.emplace_back( std::move( feedback ) );
-}
-
-static const struct wp_presentation_interface presentation_time_impl = {
-	.destroy = presentation_time_destroy,
-	.feedback = presentation_time_feedback,
-};
-
-static void presentation_time_bind( struct wl_client *client, void *data, uint32_t version, uint32_t id )
-{
-	struct wl_resource *resource = wl_resource_create( client, &wp_presentation_interface, version, id );
-	wl_resource_set_implementation( resource, &presentation_time_impl, NULL, NULL );
-
-	wp_presentation_send_clock_id( resource, CLOCK_MONOTONIC );
-}
-
-static void create_presentation_time( void )
-{
-	uint32_t version = 1;
-	wl_global_create( wlserver.display, &wp_presentation_interface, version, NULL, presentation_time_bind );
-}
-
 void wlserver_presentation_feedback_presented( std::vector<wlserver_presentation_feedback_ref>& presentation_feedbacks, uint64_t last_refresh_nsec, uint64_t refresh_cycle, uint64_t sequence )
 {
-	uint32_t flags = 0;
+	// The target vblank is estimated from the last hardware timestamp.
+	const uint32_t flags = WP_PRESENTATION_FEEDBACK_KIND_VSYNC | WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK;
 
-	// Don't know when we want to send this.
-	// Not useful for an app to know.
-	flags |= WP_PRESENTATION_FEEDBACK_KIND_VSYNC;
+	uint64_t tvSec = last_refresh_nsec / 1'000'000'000ul;
+	uint32_t tvNsec = static_cast<uint32_t>( last_refresh_nsec % 1'000'000'000ul );
 
-	// We set HW clock because it's based on the HW clock of the last page flip.
-	flags |= WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK;
-
-	// We don't set HW_COMPLETION because we actually kinda are using a timer here.
-	// We want to signal this event at latest latch time, but with the info of the refresh
-	// cadence we want to track.
-
-	// Probably. Not delaying sending this to find out.
-	// Not useful for an app to know.
-	flags |= WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY;
-
-	for (auto& feedback : presentation_feedbacks)
+	for ( auto& feedback : presentation_feedbacks )
 	{
-		if ( !feedback->resource )
+		if ( !feedback )
 			continue;
 
-		timespec last_refresh_ts;
-		last_refresh_ts.tv_sec = time_t(last_refresh_nsec / 1'000'000'000ul);
-		last_refresh_ts.tv_nsec = long(last_refresh_nsec % 1'000'000'000ul);
-
-		wp_presentation_feedback_send_presented(
-			feedback->resource,
-			last_refresh_ts.tv_sec >> 32,
-			last_refresh_ts.tv_sec & 0xffffffff,
-			last_refresh_ts.tv_nsec,
-			uint32_t(refresh_cycle),
-			sequence >> 32,
-			sequence & 0xffffffff,
-			flags);
-		wl_resource_destroy( feedback->resource );
+		feedback->SendPresented( tvSec, tvNsec, static_cast<uint32_t>( refresh_cycle ), sequence, flags );
 	}
 
 	presentation_feedbacks.clear();
@@ -1865,13 +2046,12 @@ void wlserver_presentation_feedback_presented( std::vector<wlserver_presentation
 // Takes no surface, the commit may outlive it in a queue nothing drains.
 void wlserver_presentation_feedback_discard( std::vector<wlserver_presentation_feedback_ref>& presentation_feedbacks )
 {
-	for (auto& feedback : presentation_feedbacks)
+	for ( auto& feedback : presentation_feedbacks )
 	{
-		if ( !feedback->resource )
+		if ( !feedback )
 			continue;
 
-		wp_presentation_feedback_send_discarded( feedback->resource );
-		wl_resource_destroy( feedback->resource );
+		feedback->SendDiscarded();
 	}
 	presentation_feedbacks.clear();
 }
@@ -1909,7 +2089,7 @@ void wlserver_present_timing_discard( gamescope::PresentTiming &timing )
 		wlserver_present_timing_report( timing, 0, 0, 0, 0, 0 );
 }
 
-void wlserver_refresh_cycle( struct wlr_surface *surface, uint64_t refresh_cycle, uint64_t refresh_interval )
+void wlserver_refresh_cycle( lilypad::WlSurface *surface, uint64_t refresh_cycle, uint64_t refresh_interval )
 {
 	wlserver_wl_surface_info *wl_info = get_wl_surface_info( surface );
 	if ( !wl_info )
@@ -1983,16 +2163,15 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	if (strcmp(iface->name, wl_output_interface.name) != 0)
 		return true;
 
-	struct wlr_output *output = (struct wlr_output *) wl_global_get_user_data(global);
-	if (!output)
-	{
-		/* Can happen if the output has been destroyed, but the client hasn't
-		 * received the wl_registry.global_remove event yet. */
-		return false;
-	}
-
 	if (g_bShutdownWLServer)
 		return false;
+
+	auto matchesServerOutput = [global]( gamescope_xwayland_server_t *server )
+	{
+		lilypad::WaylandOutput *output = server ? server->get_output() : nullptr;
+		lilypad::WaylandGlobal *outputGlobal = output ? output->GetGlobal() : nullptr;
+		return outputGlobal && outputGlobal->GetWlGlobal() == global;
+	};
 
 	/* We create one wl_output global per Xwayland server, to easily have
 	 * per-server output configuration. Only expose the wl_output belonging to
@@ -2000,7 +2179,7 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	for (size_t i = 0; i < wlserver.wlr.xwayland_servers.size(); i++) {
 		gamescope_xwayland_server_t *server = wlserver.wlr.xwayland_servers[i].get();
 		if (server && server->get_client() == client)
-			return server->get_output() == output;
+			return matchesServerOutput(server);
 	}
 
 	if (wlserver.wlr.xwayland_servers.empty())
@@ -2009,7 +2188,7 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	gamescope_xwayland_server_t *server = wlserver.wlr.xwayland_servers[0].get();
 	/* If we aren't an xwayland server, then only expose the first wl_output
 	 * that's associated with from server 0. */
-	return server && server->get_output() == output;
+	return matchesServerOutput(server);
 }
 
 void wlserver_emit( std::function<void()> func )
@@ -2035,8 +2214,6 @@ static void wlserver_destroy_display()
 }
 
 static bool wlsession_create( void ) {
-	wlserver.wlr.headless_backend = wlr_headless_backend_create( wlserver.event_loop );
-
 	wl_display_set_global_filter(wlserver.display, filter_global, nullptr);
 
 	const struct wlserver_output_info output_info = {
@@ -2155,14 +2332,6 @@ gamescope_xwayland_server_t::gamescope_xwayland_server_t(wl_display *display, in
 	}
 	wl_signal_add(&xwayland_server->events.ready, &xwayland_ready_listener);
 
-	output = wlr_headless_add_output(wlserver.wlr.headless_backend, 1280, 720);
-	output_state = new wlr_output_state;
-	wlr_output_state_init(output_state);
-
-	output->make = strdup("gamescope");  // freed by wlroots
-	output->model = strdup("gamescope"); // freed by wlroots
-	wlr_output_set_name(output, "gamescope");
-
 	int refresh = g_nNestedRefresh;
 	if (refresh == 0) {
 		refresh = g_nOutputRefresh;
@@ -2176,29 +2345,32 @@ gamescope_xwayland_server_t::gamescope_xwayland_server_t(wl_display *display, in
 		height = g_nOutputHeight;
 	}
 
-	wlr_output_state_set_enabled(output_state, true);
-	wlr_output_state_set_custom_mode(output_state, width, height, refresh);
-	if (!wlr_output_commit_state(output, output_state))
-	{
-		wl_log.errorf("Failed to commit headless output");
-		abort();
-	}
+	output = std::make_unique<lilypad::WaylandOutput>(
+		wlserver.wayland_display,
+		"gamescope",
+		lilypad::WaylandOutputMode{
+			.width = width,
+			.height = height,
+			.refreshmHz = refresh,
+		} );
 
 	update_output_info();
-
-	wlr_output_create_global(output, wlserver.display);
 }
 
 gamescope_xwayland_server_t::~gamescope_xwayland_server_t()
 {
 	for ( auto &entry : wayland_commit_queue )
+	{
 		wlserver_present_timing_discard( entry.present_timing );
+		wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+	}
 
 	/* Clear content overrides */
 	for (auto& co : content_overrides)
 	{
-		wl_list_remove( &co.second->surface_destroy_listener.link );
-		free( co.second );
+		if ( co.second->surface )
+			co.second->surface->RemoveObserver( co.second );
+		delete co.second;
 	}
 	content_overrides.clear();
 
@@ -2206,56 +2378,19 @@ gamescope_xwayland_server_t::~gamescope_xwayland_server_t()
 
 	wlr_xwayland_server_destroy(xwayland_server);
 	xwayland_server = nullptr;
-
-	wlr_output_destroy(output);
-	delete output_state;	
 }
 
 void gamescope_xwayland_server_t::update_output_info()
 {
 	const auto *info = &wlserver.output_info;
-
-	output->phys_width = info->phys_width;
-	output->phys_height = info->phys_height;
-	struct wl_resource *resource;
-	wl_resource_for_each(resource, &output->resources) {
-		wl_output_send_geometry(resource, 0, 0,
-			output->phys_width, output->phys_height, output->subpixel,
-			output->make, output->model, output->transform);
-	}
-	wlr_output_schedule_done(output);
-
-	wlr_output_set_description(output, info->description);
+	if ( output )
+		output->SetInfo( info->description ? info->description : "", info->phys_width, info->phys_height );
 }
 
-static void xdg_surface_map(struct wl_listener *listener, void *data) {
-	struct wlserver_xdg_surface_info* info =
-		wl_container_of(listener, info, map);
-
-	info->mapped = true;
-	wlserver.xdg_dirty = true;
-}
-
-static void xdg_surface_unmap(struct wl_listener *listener, void *data) {
-	struct wlserver_xdg_surface_info* info =
-		wl_container_of(listener, info, unmap);
-
-	info->mapped = false;
-	wlserver.xdg_dirty = true;
-
-	// The focus pass skips unmapped overlays and won't release their input.
-	struct wlr_surface *pSurface = info->main_surface;
-	if ( pSurface && pSurface == wlserver.kb_focus_surface )
-		wlserver_release_layer_keyboard_focus();
-	if ( pSurface && pSurface == wlserver.clicked_overlay )
-		wlserver.clicked_overlay = nullptr;
-	if ( pSurface && std::erase( wlserver.pointer_overlays, pSurface ) )
-		wlserver_refresh_pointer_target();
-}
-
-static void waylandy_surface_destroy(struct wl_listener *listener, void *data) {
-	struct wlserver_xdg_surface_info* info =
-		wl_container_of(listener, info, destroy);
+static void waylandy_surface_destroy( wlserver_xdg_surface_info *info )
+{
+	if ( !info )
+		return;
 
 	wlserver_wl_surface_info *wlserver_surface = nullptr;
 
@@ -2274,7 +2409,30 @@ static void waylandy_surface_destroy(struct wl_listener *listener, void *data) {
 		wlserver_surface->xdg_surface = nullptr;
 }
 
-wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, struct wlr_surface *surface)
+static void wlserver_publish_xdg_window( const std::shared_ptr<steamcompmgr_win_t> &window, lilypad::WlSurface *surface )
+{
+	{
+		std::unique_lock lock( g_wlserver_xdg_shell_windows_lock );
+		wlserver.xdg_wins.emplace_back( window );
+	}
+
+	for ( auto it = g_PendingCommits.begin(); it != g_PendingCommits.end(); )
+	{
+		if ( it->surf == surface )
+		{
+			ResListEntry_t pending = std::move( *it );
+			pending.win_seq = window->seq;
+			wlserver_xdg_commit( std::move( pending ) );
+			it = g_PendingCommits.erase( it );
+		}
+		else
+		{
+			it++;
+		}
+	}
+}
+
+std::shared_ptr<steamcompmgr_win_t> waylandy_type_surface_new(struct wl_client *client, lilypad::WlSurface *surface)
 {
 	wlserver_wl_surface_info *wlserver_surface = get_wl_surface_info(surface);
 	if (!wlserver_surface)
@@ -2284,11 +2442,6 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 	}
 
 	auto window = std::make_shared<steamcompmgr_win_t>();
-	{
-		std::unique_lock lock(g_wlserver_xdg_shell_windows_lock);
-		wlserver.xdg_wins.emplace_back(window);
-	}
-
 	window->seq = ++g_lastWinSeq;
 	window->type = steamcompmgr_win_type_t::XDG;
 	if ( client )
@@ -2308,114 +2461,87 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 
 	wlserver_surface->xdg_surface = xdg_surface_info;
 
-	xdg_surface_info->map.notify = xdg_surface_map;
-	wl_signal_add(&surface->events.map, &xdg_surface_info->map);
-	xdg_surface_info->unmap.notify = xdg_surface_unmap;
-	wl_signal_add(&surface->events.unmap, &xdg_surface_info->unmap);
+	auto *callbacks = new WlserverXdgSurfaceCallbacks();
+	callbacks->info = xdg_surface_info;
+	xdg_surface_info->callbacks = callbacks;
 
-	for (auto it = g_PendingCommits.begin(); it != g_PendingCommits.end();)
-	{
-		if (it->surf == surface)
-		{
-			ResListEntry_t pending = std::move( *it );
-
-			wlserver_xdg_commit( std::move( pending ) );
-
-			it = g_PendingCommits.erase(it);
-		}
-		else
-		{
-			it++;
-		}
-	}
-
-	return xdg_surface_info;
+	return window;
 }
 
-static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel )
+static void xdg_toplevel_apply_state( lilypad::XdgToplevel *toplevel )
 {
-	const bool bMaximized = toplevel->requested.maximized;
-	const bool bFullscreen = toplevel->requested.fullscreen;
+	const bool bMaximized = toplevel->GetRequested().maximized;
+	const bool bFullscreen = toplevel->GetRequested().fullscreen;
 	const bool bFill = ( bMaximized || bFullscreen ) && g_nNestedWidth > 0 && g_nNestedHeight > 0;
 	const int nWidth = bFill ? g_nNestedWidth : 0;
 	const int nHeight = bFill ? g_nNestedHeight : 0;
 
-	if ( !toplevel->base->initialized )
-	{
-		toplevel->scheduled.maximized = bMaximized;
-		toplevel->scheduled.fullscreen = bFullscreen;
-		toplevel->scheduled.width = nWidth;
-		toplevel->scheduled.height = nHeight;
-		return;
-	}
-
-	wlr_xdg_toplevel_set_maximized( toplevel, bMaximized );
-	wlr_xdg_toplevel_set_fullscreen( toplevel, bFullscreen );
-	wlr_xdg_toplevel_set_size( toplevel, nWidth, nHeight );
+	toplevel->SetMaximized( bMaximized );
+	toplevel->SetFullscreen( bFullscreen );
+	toplevel->SetSize( nWidth, nHeight );
 }
 
-static void xdg_toplevel_destroy( struct wl_listener *listener, void *data )
+void xdg_toplevel_new( lilypad::XdgToplevel &toplevel )
 {
-	wlserver_xdg_surface_info *info = wl_container_of( listener, info, toplevel_destroy );
-
-	xdg_toplevel_remove_listeners( info );
-	wl_list_remove( &info->toplevel_destroy.link );
-}
-
-static void xdg_toplevel_request_maximize( struct wl_listener *listener, void *data )
-{
-	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_maximize );
-	if ( info->xdg_surface && info->xdg_surface->toplevel )
-		xdg_toplevel_apply_state( info->xdg_surface->toplevel );
-}
-
-static void xdg_toplevel_request_fullscreen( struct wl_listener *listener, void *data )
-{
-	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_fullscreen );
-	if ( info->xdg_surface && info->xdg_surface->toplevel )
-		xdg_toplevel_apply_state( info->xdg_surface->toplevel );
-}
-
-void xdg_toplevel_new(struct wl_listener *listener, void *data)
-{
-	struct wlr_xdg_toplevel *toplevel = (struct wlr_xdg_toplevel *)data;
-	struct wlr_xdg_surface *xdg_surface = toplevel->base;
-
-	wlserver_xdg_surface_info *surface_info = waylandy_type_surface_new(xdg_surface->client->client, xdg_surface->surface);
-	if (!surface_info)
+	lilypad::XdgSurface *xdg_surface = toplevel.GetBase();
+	if ( !xdg_surface )
 		return;
 
-	surface_info->destroy.notify = waylandy_surface_destroy;
-	wl_signal_add(&xdg_surface->events.destroy, &surface_info->destroy);
+	std::shared_ptr<steamcompmgr_win_t> window = waylandy_type_surface_new( xdg_surface->GetClient(), xdg_surface->GetSurface() );
+	if ( !window )
+		return;
 
+	wlserver_xdg_surface_info *surface_info = &window->xdg().surface;
 	surface_info->xdg_surface = xdg_surface;
 
-	surface_info->request_maximize.notify = xdg_toplevel_request_maximize;
-	wl_signal_add(&toplevel->events.request_maximize, &surface_info->request_maximize);
-	surface_info->request_fullscreen.notify = xdg_toplevel_request_fullscreen;
-	wl_signal_add(&toplevel->events.request_fullscreen, &surface_info->request_fullscreen);
-	surface_info->toplevel_destroy.notify = xdg_toplevel_destroy;
-	wl_signal_add(&toplevel->events.destroy, &surface_info->toplevel_destroy);
-	surface_info->bToplevelListeners = true;
+	toplevel.SetWmCapabilities( lilypad::XdgWmCapabilityMaximize | lilypad::XdgWmCapabilityFullscreen );
+
+	WlserverXdgSurfaceCallbacks *callbacks = surface_info->callbacks;
+	callbacks->xdgSurface = xdg_surface;
+	callbacks->toplevel = &toplevel;
+	xdg_surface->AddObserver( callbacks );
+	toplevel.AddObserver( callbacks );
+
+	wlserver_publish_xdg_window( window, xdg_surface->GetSurface() );
 }
 
-
-void layer_shell_surface_new(struct wl_listener *listener, void *data)
+void layer_shell_surface_new( lilypad::WlrLayerSurfaceV1 &layer_surface )
 {
-	struct wlr_layer_surface_v1 *layer_surface = (struct wlr_layer_surface_v1 *)data;
-
-	wlserver_xdg_surface_info *surface_info = waylandy_type_surface_new(nullptr, layer_surface->surface);
-	if (!surface_info)
+	std::shared_ptr<steamcompmgr_win_t> window = waylandy_type_surface_new( nullptr, layer_surface.GetSurface() );
+	if ( !window )
 		return;
 
-	surface_info->destroy.notify = waylandy_surface_destroy;
-	wl_signal_add(&layer_surface->events.destroy, &surface_info->destroy);
+	wlserver_xdg_surface_info *surface_info = &window->xdg().surface;
+	surface_info->layer_surface = &layer_surface;
 
-	surface_info->layer_surface = layer_surface;
+	WlserverXdgSurfaceCallbacks *callbacks = surface_info->callbacks;
+	callbacks->layerSurface = &layer_surface;
+	layer_surface.AddObserver( callbacks );
 
-	surface_info->win->isExternalOverlay = true;
-	wl_client_get_credentials( wl_resource_get_client( layer_surface->resource ), &surface_info->win->pid, nullptr, nullptr );
+	window->isExternalOverlay = true;
+	wl_client_get_credentials( layer_surface.GetClient(), &window->pid, nullptr, nullptr );
+
+	wlserver_publish_xdg_window( window, layer_surface.GetSurface() );
 }
+
+struct WlserverXdgShellObserver final : public lilypad::IXdgShellObserver
+{
+	void OnNewToplevel( lilypad::XdgToplevel &toplevel ) override
+	{
+		xdg_toplevel_new( toplevel );
+	}
+};
+
+struct WlserverLayerShellObserver final : public lilypad::IWlrLayerShellV1Observer
+{
+	void OnNewLayerSurface( lilypad::WlrLayerSurfaceV1 &surface ) override
+	{
+		layer_shell_surface_new( surface );
+	}
+};
+
+static WlserverXdgShellObserver s_XdgShellObserver;
+static WlserverLayerShellObserver s_LayerShellObserver;
 
 #if HAVE_LIBEIS
 static gamescope::CAsyncWaiter g_LibEisWaiter( "gamescope-eis" );
@@ -2481,6 +2607,10 @@ static void wlserver_update_keymap()
 		wlserver_set_keyboard_keymap( &wlserver.keyboard_group->keyboard, keymap );
 		for ( struct wlserver_keyboard *pKeyboard : s_Keyboards )
 			wlserver_set_keyboard_keymap( pKeyboard->wlr, keymap );
+		if ( wlserver.group_keyboard && !wlserver.group_keyboard->SetKeymap( keymap ) )
+			wl_log.errorf( "Failed to set keymap on group keyboard" );
+		if ( wlserver.virtual_keyboard && !wlserver.virtual_keyboard->SetKeymap( keymap ) )
+			wl_log.errorf( "Failed to set keymap on virtual keyboard" );
 	}
 	else
 	{
@@ -2518,10 +2648,22 @@ static constexpr size_t k_uMaxClipboardSize = 16 * 1024 * 1024;
 // Text of the selection that is currently set on the seat, as far as we know.
 // Only touched on the Wayland thread.
 static std::string s_sWaylandClipboard;
+static bool s_bSettingClipboard = false;
 
-struct wlserver_clipboard_source : wlr_data_source
+class WlserverClipboardSource final : public lilypad::DataSource
 {
-	std::shared_ptr<const std::string> pContents;
+public:
+	explicit WlserverClipboardSource( std::string sContents )
+		: m_pContents{ std::make_shared<const std::string>( std::move( sContents ) ) }
+	{
+		for ( const char *pszMimeType : s_pszClipboardTextMimeTypes )
+			AddMimeType( pszMimeType );
+	}
+
+	void Send( const char *pszMimeType, int32_t nFd ) override;
+
+private:
+	std::shared_ptr<const std::string> m_pContents;
 };
 
 struct wlserver_clipboard_write
@@ -2583,16 +2725,17 @@ static int wlserver_clipboard_write_handle( int nFd, uint32_t uMask, void *pData
 	return 0;
 }
 
-static void wlserver_clipboard_source_send( struct wlr_data_source *pWlrSource, const char *pszMimeType, int32_t nFd )
+void WlserverClipboardSource::Send( const char *pszMimeType, int32_t nFd )
 {
-	wlserver_clipboard_source *pSource = static_cast<wlserver_clipboard_source *>( pWlrSource );
+	if ( nFd < 0 )
+		return;
 
 	// Non-blocking, so a slow reader can't stall the Wayland thread.
 	fcntl( nFd, F_SETFL, fcntl( nFd, F_GETFL ) | O_NONBLOCK );
 
 	wlserver_clipboard_write *pWrite = new wlserver_clipboard_write;
 	pWrite->nFd = nFd;
-	pWrite->pContents = pSource->pContents;
+	pWrite->pContents = m_pContents;
 
 	// Most pastes fit the pipe in one go, only watch the fd for what is left.
 	if ( !wlserver_clipboard_write_some( pWrite ) )
@@ -2602,22 +2745,11 @@ static void wlserver_clipboard_source_send( struct wlr_data_source *pWlrSource, 
 		wlserver_clipboard_write_finish( pWrite );
 }
 
-static void wlserver_clipboard_source_destroy( struct wlr_data_source *pWlrSource )
-{
-	delete static_cast<wlserver_clipboard_source *>( pWlrSource );
-}
-
-static const struct wlr_data_source_impl s_ClipboardSourceImpl =
-{
-	.send = wlserver_clipboard_source_send,
-	.destroy = wlserver_clipboard_source_destroy,
-};
-
 struct wlserver_clipboard_read
 {
 	int nFd = -1;
 	struct wl_event_source *pEventSource = nullptr;
-	struct wlr_data_source *pWlrSource = nullptr;
+	lilypad::Rc<lilypad::DataSource> pSource;
 	std::string sContents;
 };
 
@@ -2633,7 +2765,10 @@ static void wlserver_clipboard_read_finish( wlserver_clipboard_read *pRead, bool
 		s_pClipboardRead = nullptr;
 
 	// Only use the text if the source we read it from is still the selection.
-	if ( bSuccess && wlserver.wlr.seat->selection_source == pRead->pWlrSource )
+	lilypad::DataSource *pActive = ( wlserver.data_device_manager && wlserver.seat )
+		? wlserver.data_device_manager->GetSelection( wlserver.seat.get() )
+		: nullptr;
+	if ( bSuccess && pActive == pRead->pSource.get() )
 	{
 		s_sWaylandClipboard = pRead->sContents;
 		gamescope_set_selection_from_wayland( std::make_shared<std::string>( std::move( pRead->sContents ) ) );
@@ -2649,26 +2784,22 @@ void wlserver_set_clipboard( const std::string &sContents )
 
 	wlserver_emit( [sContents]
 	{
-		if ( wlserver.wlr.seat && ( !wlserver.wlr.seat->selection_source || sContents != s_sWaylandClipboard ) )
+		if ( !wlserver.seat || !wlserver.data_device_manager )
+			return;
+
+		lilypad::DataSource *pActive = wlserver.data_device_manager->GetSelection( wlserver.seat.get() );
+		if ( !pActive || sContents != s_sWaylandClipboard )
 		{
 			// Ours supersedes a client copy that is still being read or waiting on steamcompmgr.
 			if ( s_pClipboardRead )
 				wlserver_clipboard_read_finish( s_pClipboardRead, false );
 			gamescope_set_selection_from_wayland( nullptr );
 
-			wlserver_clipboard_source *pSource = new wlserver_clipboard_source;
-			wlr_data_source_init( pSource, &s_ClipboardSourceImpl );
-			pSource->pContents = std::make_shared<const std::string>( sContents );
-
-			for ( const char *pszMimeType : s_pszClipboardTextMimeTypes )
-			{
-				char **ppMimeType = (char **) wl_array_add( &pSource->mime_types, sizeof( char * ) );
-				if ( ppMimeType )
-					*ppMimeType = strdup( pszMimeType );
-			}
-
+			lilypad::Rc<WlserverClipboardSource> pSource = new WlserverClipboardSource( sContents );
 			s_sWaylandClipboard = sContents;
-			wlr_seat_set_selection( wlserver.wlr.seat, pSource, wl_display_next_serial( wlserver.display ) );
+			s_bSettingClipboard = true;
+			wlserver.data_device_manager->SetSelection( wlserver.seat.get(), pSource.get() );
+			s_bSettingClipboard = false;
 		}
 	} );
 }
@@ -2704,19 +2835,15 @@ static int wlserver_clipboard_read_handle( int nFd, uint32_t uMask, void *pData 
 	return 0;
 }
 
-static struct wl_listener s_RequestSetSelectionListener;
-
 // Xwayland cursors use XFixes instead of this state.
 static struct
 {
 	struct wl_client *pClient = nullptr;
-	struct wlr_surface *pSurface = nullptr;
+	lilypad::WlSurface *pSurface = nullptr;
 	int32_t nHotspotX = 0;
 	int32_t nHotspotY = 0;
 	ClientCursorImage_t image;
 	uint64_t ulSerial = 0;
-	struct wl_listener commit{};
-	struct wl_listener destroy{};
 	struct wl_listener clientDestroy{};
 } s_ClientCursor;
 static std::mutex s_ClientCursorImageMutex;
@@ -2724,8 +2851,8 @@ static std::atomic<uint64_t> s_ulActiveClientCursorSerial = { 0 };
 
 static void wlserver_update_client_cursor_active()
 {
-	struct wlr_seat_client *pFocused = wlserver.wlr.seat->pointer_state.focused_client;
-	uint64_t ulSerial = pFocused && s_ClientCursor.pClient && pFocused->client == s_ClientCursor.pClient ? s_ClientCursor.ulSerial : 0;
+	wl_client *pFocusedClient = wlserver.seat ? wlserver.seat->GetPointerFocusClient() : nullptr;
+	uint64_t ulSerial = pFocusedClient && s_ClientCursor.pClient && pFocusedClient == s_ClientCursor.pClient ? s_ClientCursor.ulSerial : 0;
 	if ( s_ulActiveClientCursorSerial.exchange( ulSerial ) != ulSerial )
 		hasCursorRepaint = true;
 }
@@ -2735,27 +2862,35 @@ static void wlserver_read_client_cursor()
 	static uint64_t s_ulSerial = 0;
 	ClientCursorImage_t image;
 
-	if ( struct wlr_surface *pSurface = s_ClientCursor.pSurface )
+	if ( lilypad::WlSurface *pSurface = s_ClientCursor.pSurface )
 	{
-		VulkanWlrTexture_t *pTex = (VulkanWlrTexture_t *) wlr_surface_get_texture( pSurface );
-		void *pData = nullptr;
-		uint32_t uFormat = 0;
-		size_t uStride = 0;
-		if ( pTex && pTex->buf && wlr_buffer_begin_data_ptr_access( pTex->buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &pData, &uFormat, &uStride ) )
+		lilypad::Rc<lilypad::WlBuffer> pBuf = pSurface->GetCurrent().buffer;
+		if ( pBuf && pBuf->TextureRef().IsShm() )
 		{
-			if ( uFormat == DRM_FORMAT_ARGB8888 || uFormat == DRM_FORMAT_XRGB8888 )
+			const lilypad::ShmTextureAttributes &attrs = pBuf->TextureRef().Get<lilypad::ShmTextureAttributes>();
+			if ( attrs.pool &&
+			     ( attrs.format == DRM_FORMAT_ARGB8888 || attrs.format == DRM_FORMAT_XRGB8888 ) &&
+			     attrs.width > 0 && attrs.height > 0 &&
+			     attrs.stride >= size_t( attrs.width ) * 4 )
 			{
-				image.nWidth = pTex->buf->width;
-				image.nHeight = pTex->buf->height;
-				image.pixels.resize( size_t( image.nWidth ) * image.nHeight );
-				for ( int32_t y = 0; y < image.nHeight; y++ )
+				lilypad::ShmAccess access = attrs.Access();
+				if ( const void *pData = access.Ptr() )
 				{
-					const uint32_t *pRow = (const uint32_t *)( (const uint8_t *)pData + y * uStride );
-					for ( int32_t x = 0; x < image.nWidth; x++ )
-						image.pixels[ y * image.nWidth + x ] = uFormat == DRM_FORMAT_XRGB8888 ? ( pRow[ x ] | 0xff000000 ) : pRow[ x ];
+					image.nWidth = static_cast<int32_t>( attrs.width );
+					image.nHeight = static_cast<int32_t>( attrs.height );
+					image.pixels.resize( size_t( image.nWidth ) * image.nHeight );
+					for ( int32_t y = 0; y < image.nHeight; y++ )
+					{
+						uint32_t *pDst = &image.pixels[ size_t( y ) * image.nWidth ];
+						memcpy( pDst, static_cast<const uint8_t *>( pData ) + size_t( y ) * attrs.stride, size_t( image.nWidth ) * sizeof( uint32_t ) );
+						if ( attrs.format == DRM_FORMAT_XRGB8888 )
+						{
+							for ( int32_t x = 0; x < image.nWidth; x++ )
+								pDst[ x ] |= 0xff000000;
+						}
+					}
 				}
 			}
-			wlr_buffer_end_data_ptr_access( pTex->buf );
 		}
 	}
 
@@ -2769,40 +2904,45 @@ static void wlserver_read_client_cursor()
 	wlserver_update_client_cursor_active();
 }
 
-static void wlserver_set_client_cursor_surface( struct wlr_surface *pSurface )
+static void wlserver_set_client_cursor_surface( lilypad::WlSurface *pSurface );
+
+struct WlserverClientCursorObserver final : public lilypad::IWlSurfaceObserver
+{
+	void OnCommit( lilypad::WlSurface &surf ) override
+	{
+		s_ClientCursor.nHotspotX -= surf.GetCurrent().dx;
+		s_ClientCursor.nHotspotY -= surf.GetCurrent().dy;
+		wlserver_read_client_cursor();
+	}
+
+	void OnSurfaceDestroyed( lilypad::WlSurface & ) override
+	{
+		wlserver_set_client_cursor_surface( nullptr );
+		wlserver_read_client_cursor();
+	}
+};
+
+static WlserverClientCursorObserver s_ClientCursorObserver;
+
+static void wlserver_set_client_cursor_surface( lilypad::WlSurface *pSurface )
 {
 	if ( s_ClientCursor.pSurface )
-	{
-		wl_list_remove( &s_ClientCursor.commit.link );
-		wl_list_remove( &s_ClientCursor.destroy.link );
-	}
+		s_ClientCursor.pSurface->RemoveObserver( &s_ClientCursorObserver );
 
 	s_ClientCursor.pSurface = pSurface;
 	if ( pSurface )
 	{
-		s_ClientCursor.commit.notify = []( struct wl_listener *, void * )
-		{
-			s_ClientCursor.nHotspotX -= s_ClientCursor.pSurface->current.dx;
-			s_ClientCursor.nHotspotY -= s_ClientCursor.pSurface->current.dy;
-			wlserver_read_client_cursor();
-		};
-		wl_signal_add( &pSurface->events.commit, &s_ClientCursor.commit );
-		s_ClientCursor.destroy.notify = []( struct wl_listener *, void * )
-		{
-			wlserver_set_client_cursor_surface( nullptr );
-			wlserver_read_client_cursor();
-		};
-		wl_signal_add( &pSurface->events.destroy, &s_ClientCursor.destroy );
+		wlserver_discard_pending_commits( pSurface );
+		pSurface->AddObserver( &s_ClientCursorObserver );
 	}
 }
 
-static void wlserver_handle_request_set_cursor( struct wl_listener *pListener, void *pData )
+static void wlserver_handle_request_set_cursor( const lilypad::SeatCursorRequest &req )
 {
-	auto *pEvent = (struct wlr_seat_pointer_request_set_cursor_event *) pData;
-	if ( pEvent->seat_client != wlserver.wlr.seat->pointer_state.focused_client )
+	if ( !req.client || req.client != wlserver.seat->GetPointerFocusClient() )
 		return;
 
-	struct wl_client *pClient = pEvent->seat_client->client;
+	struct wl_client *pClient = req.client;
 	for ( auto &pServer : wlserver.wlr.xwayland_servers )
 	{
 		if ( pServer && pServer->get_client() == pClient )
@@ -2823,12 +2963,11 @@ static void wlserver_handle_request_set_cursor( struct wl_listener *pListener, v
 		};
 		wl_client_add_destroy_listener( pClient, &s_ClientCursor.clientDestroy );
 	}
-	s_ClientCursor.nHotspotX = pEvent->hotspot_x;
-	s_ClientCursor.nHotspotY = pEvent->hotspot_y;
-	wlserver_set_client_cursor_surface( pEvent->surface );
+	s_ClientCursor.nHotspotX = req.hotspotX;
+	s_ClientCursor.nHotspotY = req.hotspotY;
+	wlserver_set_client_cursor_surface( req.surface );
 	wlserver_read_client_cursor();
 }
-static struct wl_listener s_RequestSetCursorListener;
 
 uint64_t wlserver_client_cursor_serial()
 {
@@ -2841,73 +2980,178 @@ ClientCursorImage_t wlserver_client_cursor_image()
 	return s_ClientCursor.image;
 }
 
-static void wlserver_handle_request_set_selection( struct wl_listener *pListener, void *pData )
+struct WlserverDataDeviceObserver final : public lilypad::IDataDeviceManagerObserver
 {
-	struct wlr_seat_request_set_selection_event *pEvent = (struct wlr_seat_request_set_selection_event *) pData;
-
-	// A newer selection supersedes whatever we were still reading.
-	if ( s_pClipboardRead )
-		wlserver_clipboard_read_finish( s_pClipboardRead, false );
-
-	wlr_seat_set_selection( wlserver.wlr.seat, pEvent->source, pEvent->serial );
-
-	s_sWaylandClipboard.clear();
-
-	if ( !pEvent->source || wlserver.wlr.seat->selection_source != pEvent->source )
-		return;
-
-	// Find the text type we like best among the ones the client offers.
-	const char *pszMimeType = nullptr;
-	char **ppOffered = (char **) pEvent->source->mime_types.data;
-	size_t uOffered = pEvent->source->mime_types.size / sizeof( char * );
-	for ( const char *pszWanted : s_pszClipboardTextMimeTypes )
+	void OnSelectionChanged( lilypad::Seat &seat, lilypad::DataSource *source ) override
 	{
-		for ( size_t i = 0; i < uOffered && !pszMimeType; i++ )
+		if ( &seat != wlserver.seat.get() )
+			return;
+
+		// Ignore updates triggered by wlserver_set_clipboard itself.
+		if ( s_bSettingClipboard )
+			return;
+
+		if ( s_pClipboardRead )
+			wlserver_clipboard_read_finish( s_pClipboardRead, false );
+
+		s_sWaylandClipboard.clear();
+
+		if ( !source )
+			return;
+
+		const char *pszMimeType = nullptr;
+		const auto &offered = source->GetMimeTypes();
+		for ( const char *pszWanted : s_pszClipboardTextMimeTypes )
 		{
-			if ( ppOffered[ i ] && !strcmp( ppOffered[ i ], pszWanted ) )
-				pszMimeType = ppOffered[ i ];
+			for ( const std::string &sOffered : offered )
+			{
+				if ( sOffered == pszWanted )
+				{
+					pszMimeType = pszWanted;
+					break;
+				}
+			}
+			if ( pszMimeType )
+				break;
 		}
-		if ( pszMimeType )
-			break;
+
+		if ( !pszMimeType )
+			return;
+
+		// Only our read end is non-blocking, the client keeps a blocking write end.
+		int nFds[ 2 ];
+		if ( pipe2( nFds, O_CLOEXEC ) != 0 )
+		{
+			wl_log.errorf_errno( "Failed to create pipe for clipboard" );
+			return;
+		}
+		fcntl( nFds[ 0 ], F_SETFL, fcntl( nFds[ 0 ], F_GETFL ) | O_NONBLOCK );
+
+		wlserver_clipboard_read *pRead = new wlserver_clipboard_read;
+		pRead->nFd = nFds[ 0 ];
+		pRead->pSource = source;
+
+		pRead->pEventSource = wl_event_loop_add_fd( wlserver.event_loop, pRead->nFd, WL_EVENT_READABLE, wlserver_clipboard_read_handle, pRead );
+		if ( !pRead->pEventSource )
+		{
+			wl_log.errorf( "Failed to watch clipboard pipe" );
+			close( nFds[ 0 ] );
+			close( nFds[ 1 ] );
+			delete pRead;
+			return;
+		}
+
+		// Closes the write end once it has been sent to the client.
+		source->Send( pszMimeType, nFds[ 1 ] );
+
+		s_pClipboardRead = pRead;
 	}
+};
 
-	if ( !pszMimeType )
-		return;
+static WlserverDataDeviceObserver s_DataDeviceObserver;
 
-	// Only our read end is non-blocking, the client keeps a blocking write end.
-	int nFds[ 2 ];
-	if ( pipe2( nFds, O_CLOEXEC ) != 0 )
+struct WlserverSeatObserver final : public lilypad::ISeatObserver
+{
+	void OnPointerFocusChanged( lilypad::Seat &, wl_client *, wl_client * ) override
 	{
-		wl_log.errorf_errno( "Failed to create pipe for clipboard" );
-		return;
+		wlserver_update_client_cursor_active();
 	}
-	fcntl( nFds[ 0 ], F_SETFL, fcntl( nFds[ 0 ], F_GETFL ) | O_NONBLOCK );
+};
 
-	wlserver_clipboard_read *pRead = new wlserver_clipboard_read;
-	pRead->nFd = nFds[ 0 ];
-	pRead->pWlrSource = pEvent->source;
+static WlserverSeatObserver s_SeatObserver;
 
-	pRead->pEventSource = wl_event_loop_add_fd( wlserver.event_loop, pRead->nFd, WL_EVENT_READABLE, wlserver_clipboard_read_handle, pRead );
-	if ( !pRead->pEventSource )
+static void wlserver_warp_to_constraint_hint();
+
+struct GamescopePointerConstraint final : public lilypad::IPointerConstraintV1Observer
+{
+	lilypad::PointerConstraintV1 *pConstraint = nullptr;
+
+	void OnSetRegion( lilypad::PointerConstraintV1 & ) override
 	{
-		wl_log.errorf( "Failed to watch clipboard pipe" );
-		close( nFds[ 0 ] );
-		close( nFds[ 1 ] );
-		delete pRead;
-		return;
+		// Re-warp if the updated region no longer contains the cursor.
+		if ( pConstraint == wlserver.GetCursorConstraint() )
+		{
+			wlserver.mouse_constraint_requires_warp = true;
+			wlserver_update_cursor_constraint();
+		}
 	}
 
-	// Closes the write end once it has been sent to the client.
-	wlr_data_source_send( pEvent->source, pszMimeType, nFds[ 1 ] );
+	void OnDestroy( lilypad::PointerConstraintV1 &constraint ) override
+	{
+		constraint.RemoveObserver( this );
 
-	s_pClipboardRead = pRead;
+		lilypad::PointerConstraintV1 *pCurrentConstraint = wlserver.GetCursorConstraint();
+		if ( pCurrentConstraint == pConstraint )
+		{
+			wlserver_warp_to_constraint_hint();
+
+			wlserver.SetMouseConstraint( nullptr );
+			wlserver.confine.Clear();
+		}
+
+		delete this;
+	}
+};
+
+struct WlserverPointerConstraintsObserver final : public lilypad::IPointerConstraintsV1Observer
+{
+	void OnNewConstraint( lilypad::PointerConstraintV1 &constraint ) override
+	{
+		GamescopePointerConstraint *pGamescopeConstraint = new GamescopePointerConstraint;
+		pGamescopeConstraint->pConstraint = &constraint;
+		constraint.AddObserver( pGamescopeConstraint );
+
+		if ( &constraint == wlserver_kb_focus_constraint() )
+			wlserver_constrain_cursor( &constraint );
+	}
+};
+
+static WlserverPointerConstraintsObserver s_PointerConstraintsObserver;
+
+static void wlserver_detach_observers()
+{
+	if ( wlserver.compositor )
+		wlserver.compositor->RemoveObserver( &s_CompositorObserver );
+	if ( wlserver.constraints )
+		wlserver.constraints->RemoveObserver( &s_PointerConstraintsObserver );
+	if ( wlserver.xdg_shell )
+		wlserver.xdg_shell->RemoveObserver( &s_XdgShellObserver );
+	if ( wlserver.layer_shell_v1 )
+		wlserver.layer_shell_v1->RemoveObserver( &s_LayerShellObserver );
+	if ( wlserver.data_device_manager )
+		wlserver.data_device_manager->RemoveObserver( &s_DataDeviceObserver );
+	if ( wlserver.seat )
+		wlserver.seat->RemoveObserver( &s_SeatObserver );
+
+	wlserver.SetMouseConstraint( nullptr );
+	wlserver.confine.Clear();
+}
+
+static void wlserver_teardown_globals()
+{
+	wlserver_detach_observers();
+
+	wlserver.xdg_shell.reset();
+	wlserver.layer_shell_v1.reset();
+	wlserver.constraints.reset();
+	wlserver.relative_pointer_manager.reset();
+	wlserver.data_device_manager.reset();
+	wlserver.compositor.reset();
+	wlserver.seat.reset();
+	wlserver.group_keyboard.reset();
+	wlserver.virtual_keyboard.reset();
+
+	if ( wlserver.wayland_display )
+	{
+		wlserver.wayland_display->LinkShmFormatProvider( nullptr );
+		wlserver.wayland_display->LinkDrmModifierProvider( nullptr, 0 );
+	}
 }
 
 static bool wlserver_create( void ) {
 	wl_list_init(&pending_surfaces);
 
 	wlserver.wlr.multi_backend = wlr_multi_backend_create( wlserver.event_loop );
-	wlr_multi_backend_add( wlserver.wlr.multi_backend, wlserver.wlr.headless_backend );
 
 	assert( wlserver.event_loop && wlserver.wlr.multi_backend );
 
@@ -2925,11 +3169,8 @@ static bool wlserver_create( void ) {
 #endif
 	}
 
-	// Create a stub wlr_keyboard only used to set the keymap
-	// We need to wait for the backend to be started before adding the device
-	struct wlr_keyboard *kbd = (struct wlr_keyboard *) calloc(1, sizeof(*kbd));
-	wlr_keyboard_init(kbd, nullptr, "virtual");
-	wlserver.wlr.virtual_keyboard_device = kbd;
+	wlserver.virtual_keyboard = std::make_unique<lilypad::SeatKeyboard>();
+	wlserver.group_keyboard = std::make_unique<lilypad::SeatKeyboard>();
 
 	// Create a keyboard group to keep all externally connected keyboards
 	// in sync (one single layout and a shared state)
@@ -2941,20 +3182,24 @@ static bool wlserver_create( void ) {
 	wl_signal_add(&keyboard->events.modifiers, &wlserver.keyboard_group_modifiers);
 	wlserver.keyboard_group_key.notify = wlserver_handle_key;
 	wl_signal_add(&keyboard->events.key, &wlserver.keyboard_group_key);
+	wlserver.keyboard_group_enter.notify = wlserver_handle_keyboard_group_enter;
+	wl_signal_add(&wlserver.keyboard_group->events.enter, &wlserver.keyboard_group_enter);
+	wlserver.keyboard_group_leave.notify = wlserver_handle_keyboard_group_leave;
+	wl_signal_add(&wlserver.keyboard_group->events.leave, &wlserver.keyboard_group_leave);
 
-	wlserver.wlr.renderer = vulkan_renderer_create();
+	wlserver.wayland_display->LinkShmFormatProvider( vulkan_get_shm_format_provider() );
+	const dev_t drm_device_id = vulkan_get_drm_device_id();
+	if ( drm_device_id != 0 )
+		wlserver.wayland_display->LinkDrmModifierProvider( vulkan_get_drm_modifier_provider(), drm_device_id, vulkan_get_drm_render_fd() );
 
-	wlr_renderer_init_wl_display(wlserver.wlr.renderer, wlserver.display);
+	wlserver.compositor = std::make_unique<lilypad::Compositor>( wlserver.wayland_display );
+	wlserver.compositor->AddObserver( &s_CompositorObserver );
 
-	wlserver.wlr.compositor = wlr_compositor_create(wlserver.display, 5, wlserver.wlr.renderer);
-
-	wl_signal_add( &wlserver.wlr.compositor->events.new_surface, &new_surface_listener );
-
-	if ( !wlr_subcompositor_create( wlserver.display ) )
-	{
-		wl_log.errorf( "Unable to create subcompositor interface" );
-		return false;
-	}
+	wlserver.wayland_display->AddProtocol<lilypad::WaylandProtocol<lilypad::WlShm>>();
+	if ( drm_device_id != 0 )
+		wlserver.wayland_display->AddProtocol<lilypad::WaylandProtocol<lilypad::LinuxDmabufV1>>();
+	wlserver.wayland_display->AddProtocol<lilypad::WaylandProtocol<lilypad::WlSubcompositor>>();
+	wlserver.wayland_display->AddProtocol<lilypad::WaylandProtocol<lilypad::WpPresentation>>();
 
 	create_ime_manager( &wlserver );
 
@@ -2976,52 +3221,24 @@ static bool wlserver_create( void ) {
 
 	create_gamescope_private();
 
-	create_presentation_time();
-
-	// Have to make this old ancient thing for compat with older XWayland.
-	// Someday, he will be purged.
-	wlr_drm_create(wlserver.display, wlserver.wlr.renderer);
-
 	if ( GetBackend()->SupportsExplicitSync() )
 	{
 		create_explicit_sync();
 		wl_log.infof( "Using explicit sync when available" );
 	}
 
-	wlserver.relative_pointer_manager = wlr_relative_pointer_manager_v1_create(wlserver.display);
-	if ( !wlserver.relative_pointer_manager )
-	{
-		wl_log.errorf( "Failed to create relative pointer manager" );
-		return false;
-	}
-	wlserver.constraints = wlr_pointer_constraints_v1_create(wlserver.display);
-	if ( !wlserver.constraints )
-	{
-		wl_log.errorf( "Failed to create pointer constraints" );
-		return false;
-	}
-	wlserver.new_pointer_constraint.notify = handle_pointer_constraint;
-	wl_signal_add(&wlserver.constraints->events.new_constraint, &wlserver.new_pointer_constraint);
+	wlserver.relative_pointer_manager = std::make_unique<lilypad::RelativePointerManagerV1>( wlserver.wayland_display );
+	wlserver.constraints = std::make_unique<lilypad::PointerConstraintsV1>( wlserver.wayland_display );
+	wlserver.constraints->AddObserver( &s_PointerConstraintsObserver );
 
-	wlr_data_device_manager_create(wlserver.display);
+	wlserver.data_device_manager = std::make_unique<lilypad::DataDeviceManager>( wlserver.wayland_display );
+	wlserver.data_device_manager->AddObserver( &s_DataDeviceObserver );
 
-	wlserver.xdg_shell = wlr_xdg_shell_create(wlserver.display, 3);
-	if (!wlserver.xdg_shell)
-	{
-		wl_log.infof("Unable to create XDG shell interface");
-		return false;
-	}
-	wlserver.new_xdg_toplevel.notify = xdg_toplevel_new;
-	wl_signal_add(&wlserver.xdg_shell->events.new_toplevel, &wlserver.new_xdg_toplevel);
+	wlserver.xdg_shell = std::make_unique<lilypad::XdgShell>( wlserver.wayland_display );
+	wlserver.xdg_shell->AddObserver( &s_XdgShellObserver );
 
-	wlserver.layer_shell_v1 = wlr_layer_shell_v1_create(wlserver.display, 4);
-	if (!wlserver.layer_shell_v1)
-	{
-		wl_log.infof("Unable to create layer shell interface");
-		return false;
-	}
-	wlserver.new_layer_shell_surface.notify = layer_shell_surface_new;
-	wl_signal_add(&wlserver.layer_shell_v1->events.new_surface, &wlserver.new_layer_shell_surface);
+	wlserver.layer_shell_v1 = std::make_unique<lilypad::WlrLayerShellV1>( wlserver.wayland_display );
+	wlserver.layer_shell_v1->AddObserver( &s_LayerShellObserver );
 
 	int result = -1;
 	int display_slot = 0;
@@ -3036,12 +3253,15 @@ static bool wlserver_create( void ) {
 	if ( result != 0 )
 	{
 		wl_log.errorf_errno("Unable to open wayland socket");
+		wlserver_teardown_globals();
 		wlr_backend_destroy( wlserver.wlr.multi_backend );
 		return false;
 	}
 
-	wlserver.wlr.seat = wlr_seat_create(wlserver.display, "seat0");
-	wlr_seat_set_capabilities( wlserver.wlr.seat, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_TOUCH );
+	wlserver.seat = std::make_unique<lilypad::Seat>( wlserver.wayland_display, "seat0" );
+	wlserver.seat->AddObserver( &s_SeatObserver );
+	wlserver.seat->SetCursorRequestHandler( wlserver_handle_request_set_cursor );
+	wlserver.seat->SetKeyboard( wlserver.virtual_keyboard.get() );
 
 	wl_log.infof("Running compositor on wayland display '%s'", wlserver.wl_display_name);
 
@@ -3051,16 +3271,10 @@ static bool wlserver_create( void ) {
 	{
 		wl_log.errorf("Failed to start backend");
 		wlr_backend_destroy( wlserver.wlr.multi_backend );
+		wlserver_teardown_globals();
 		wlserver_destroy_display();
 		return false;
 	}
-
-	s_RequestSetSelectionListener.notify = wlserver_handle_request_set_selection;
-	wl_signal_add( &wlserver.wlr.seat->events.request_set_selection, &s_RequestSetSelectionListener );
-	s_RequestSetCursorListener.notify = wlserver_handle_request_set_cursor;
-	wl_signal_add( &wlserver.wlr.seat->events.request_set_cursor, &s_RequestSetCursorListener );
-
-	wl_signal_emit( &wlserver.wlr.multi_backend->events.new_input, kbd );
 
 #if HAVE_LIBEIS
 	{
@@ -3144,24 +3358,18 @@ void wlserver_run(void)
 		{
 			std::unique_lock lock3(wlserver.xdg_commit_lock);
 			for ( auto &entry : wlserver.xdg_commit_queue )
+			{
 				wlserver_present_timing_discard( entry.present_timing );
+				wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+			}
 			wlserver.xdg_commit_queue.clear();
 		}
 
 		{
 			std::unique_lock lock4(wlserver.non_toplevel_commit_lock);
 			for ( auto &entry : wlserver.non_toplevel_commit_queue )
-			{
 				wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-				if ( entry.buf )
-					wlr_buffer_unlock( entry.buf );
-			}
 			wlserver.non_toplevel_commit_queue.clear();
-		}
-
-		{
-			std::unique_lock lock2(g_wlserver_xdg_shell_windows_lock);
-			wlserver.xdg_wins.clear();
 		}
 	} );
 
@@ -3177,20 +3385,16 @@ void wlserver_run(void)
 		// wlroots will restart it automatically.
 		wlserver.wlr.xwayland_servers.clear();
 
-		{
-			std::vector<NonToplevelCommit_t> &deferred = wlserver_non_toplevel_deferred_commits();
-			for ( auto &entry : deferred )
-				wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-			deferred.clear();
-		}
+		for ( auto &entry : wlserver.childPresentations )
+			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+		wlserver.childPresentations.clear();
 
-		wl_list_remove( &new_surface_listener.link );
+		if ( s_pClipboardRead )
+			wlserver_clipboard_read_finish( s_pClipboardRead, false );
+
 		wl_list_remove( &new_input_listener.link );
-		wl_list_remove( &wlserver.new_pointer_constraint.link );
-		wl_list_remove( &wlserver.new_xdg_toplevel.link );
-		wl_list_remove( &wlserver.new_layer_shell_surface.link );
-		wl_list_remove( &s_RequestSetSelectionListener.link );
-		wl_list_remove( &s_RequestSetCursorListener.link );
+		wlserver_detach_observers();
+
 		wlserver_set_client_cursor_surface( nullptr );
 		if ( s_ClientCursor.pClient )
 			wl_list_remove( &s_ClientCursor.clientDestroy.link );
@@ -3200,6 +3404,16 @@ void wlserver_run(void)
 		if ( wlserver.wlr.session )
 			wl_list_remove( &wlserver.session_active.link );
 #endif
+
+		if ( wlserver.display )
+			wl_display_destroy_clients( wlserver.display );
+
+		{
+			std::unique_lock lock2(g_wlserver_xdg_shell_windows_lock);
+			wlserver.xdg_wins.clear();
+		}
+
+		wlserver_teardown_globals();
 
 		wlserver_destroy_display();
 	} );
@@ -3211,38 +3425,30 @@ void wlserver_shutdown()
 	s_WaylandWaiter.Nudge();
 }
 
-void wlserver_keyboardfocus( struct wlr_surface *surface, bool bConstrain )
+void wlserver_keyboardfocus( lilypad::WlSurface *surface, bool bConstrain )
 {
 	assert( wlserver_is_command_thread() );
 
 	if (wlserver.kb_focus_surface != surface) {
 		if ( wlserver.kb_focus_surface ) {
-			auto wl_surf = get_wl_surface_info( wlserver.kb_focus_surface );
-			if ( wl_surf && wl_surf->xdg_surface ) {
-				auto old_xdg = wlr_xdg_surface_try_from_wlr_surface( wlserver.kb_focus_surface );
-				if ( old_xdg && old_xdg->toplevel )
-					wlr_xdg_toplevel_set_activated( old_xdg->toplevel, false );
-			}
+			if ( lilypad::XdgToplevel *old_toplevel = lilypad::XdgToplevel::TryFromSurface( wlserver.kb_focus_surface ) )
+				old_toplevel->SetActivated( false );
 		}
 
 		if ( surface ) {
-			auto wl_surf = get_wl_surface_info( surface );
-			if ( wl_surf && wl_surf->xdg_surface ) {
-				auto new_xdg = wlr_xdg_surface_try_from_wlr_surface( surface );
-				if ( new_xdg && new_xdg->toplevel )
-					wlr_xdg_toplevel_set_activated( new_xdg->toplevel, true );
-			}
+			if ( lilypad::XdgToplevel *new_toplevel = lilypad::XdgToplevel::TryFromSurface( surface ) )
+				new_toplevel->SetActivated( true );
 		}
 	}
 
-	assert( wlserver.wlr.virtual_keyboard_device != nullptr );
-	wlr_seat_set_keyboard( wlserver.wlr.seat, wlserver.wlr.virtual_keyboard_device );
+	assert( wlserver.virtual_keyboard != nullptr );
+	if ( wlserver.seat->GetKeyboard() != wlserver.group_keyboard.get() )
+		wlserver.seat->SetKeyboard( wlserver.virtual_keyboard.get() );
 
-	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard( wlserver.wlr.seat );
-	if ( keyboard == nullptr )
-		wlr_seat_keyboard_notify_enter( wlserver.wlr.seat, surface, nullptr, 0, nullptr);
+	if ( surface )
+		wlserver.seat->KeyboardEnter( surface );
 	else
-		wlr_seat_keyboard_notify_enter( wlserver.wlr.seat, surface, keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
+		wlserver.seat->KeyboardClearFocus();
 
 	wlserver.kb_focus_surface = surface;
 
@@ -3255,27 +3461,27 @@ void wlserver_release_layer_keyboard_focus()
 {
 	assert( wlserver_is_command_thread() );
 
-	if ( !wlserver.kb_focus_surface || !wlr_layer_surface_v1_try_from_wlr_surface( wlserver.kb_focus_surface ) )
+	if ( !wlserver.kb_focus_surface || !lilypad::WlrLayerSurfaceV1::TryFromSurface( wlserver.kb_focus_surface ) )
 		return;
 
-	wlr_seat_keyboard_notify_clear_focus( wlserver.wlr.seat );
+	wlserver.seat->KeyboardClearFocus();
 	wlserver.kb_focus_surface = nullptr;
 	wlserver_constrain_cursor( nullptr );
 }
 
-bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press )
+bool wlserver_process_hotkeys( lilypad::SeatKeyboard *pDeviceKey, struct xkb_state *pXkbState, uint32_t key, bool press )
 {
 	xkb_keycode_t keycode = key + 8;
 
 	// Remember the sym at press time so a release erases exactly what the press inserted.
 	if ( press )
 	{
-		xkb_keysym_t keysym = xkb_state_key_get_one_sym( keyboard->xkb_state, keycode );
-		wlserver.mapPressedHotkeyKeys[ { keyboard, keycode } ] = NormalizeKeysymForHotkey( keysym );
+		xkb_keysym_t keysym = pXkbState ? xkb_state_key_get_one_sym( pXkbState, keycode ) : XKB_KEY_NoSymbol;
+		wlserver.mapPressedHotkeyKeys[ { pDeviceKey, keycode } ] = NormalizeKeysymForHotkey( keysym );
 	}
 	else
 	{
-		auto it = wlserver.mapPressedHotkeyKeys.find( { keyboard, keycode } );
+		auto it = wlserver.mapPressedHotkeyKeys.find( { pDeviceKey, keycode } );
 
 		// A release we never saw the press for cannot end a binding.
 		if ( it == wlserver.mapPressedHotkeyKeys.end() )
@@ -3331,14 +3537,16 @@ bool wlserver_process_hotkeys( wlr_keyboard *keyboard, uint32_t key, bool press 
 void wlserver_key( uint32_t key, bool press, uint32_t time )
 {
 	assert( wlserver_is_command_thread() );
+	assert( wlserver.virtual_keyboard != nullptr );
 
-	wlr_keyboard *keyboard = wlserver.wlr.virtual_keyboard_device;
-
-	if ( !wlserver_process_hotkeys( keyboard, key, press ) )
+	if ( !wlserver_process_hotkeys( wlserver.virtual_keyboard.get(), wlserver.virtual_keyboard->GetXkbState(), key, press ) )
 	{
-		assert( keyboard != nullptr );
-		wlr_seat_set_keyboard( wlserver.wlr.seat, keyboard );
-		wlr_seat_keyboard_notify_key( wlserver.wlr.seat, time, key, press );
+		wlserver.seat->SetKeyboard( wlserver.virtual_keyboard.get() );
+		wlserver.seat->KeyboardKey( time, key, press );
+	}
+	else if ( !press )
+	{
+		wlserver.virtual_keyboard->SetKeyPressed( key, false );
 	}
 
 	bump_input_counter();
@@ -3348,24 +3556,26 @@ void wlserver_keyboard_modifiers( uint32_t depressed, uint32_t latched, uint32_t
 {
 	assert( wlserver_is_command_thread() );
 
-	wlr_keyboard *keyboard = wlserver.wlr.virtual_keyboard_device;
-	if ( keyboard->keymap && group >= xkb_keymap_num_layouts( keyboard->keymap ) )
+	xkb_keymap *keymap = wlserver.virtual_keyboard->GetKeymap();
+	if ( keymap && group >= xkb_keymap_num_layouts( keymap ) )
 		group = 0;
-	keyboard->modifiers = { .depressed = depressed, .latched = latched, .locked = locked, .group = group };
 
-	if ( wlserver.wlr.seat->keyboard_state.keyboard == keyboard )
-		wlr_seat_keyboard_notify_modifiers( wlserver.wlr.seat, &keyboard->modifiers );
+	lilypad::KeyboardModifiers mods = { .depressed = depressed, .latched = latched, .locked = locked, .group = group };
+	wlserver.virtual_keyboard->SetModifiers( mods );
+
+	if ( wlserver.seat->GetKeyboard() == wlserver.virtual_keyboard.get() )
+		wlserver.seat->KeyboardSendModifiers( mods );
 
 	bump_input_counter();
 }
 
 void wlserver_keyboard_release_modifiers()
 {
-	const wlr_keyboard_modifiers &mods = wlserver.wlr.virtual_keyboard_device->modifiers;
+	const lilypad::KeyboardModifiers &mods = wlserver.virtual_keyboard->GetModifiers();
 	wlserver_keyboard_modifiers( 0, 0, mods.locked, mods.group );
 }
 
-struct wlr_surface *wlserver_surface_to_main_surface( struct wlr_surface *pSurface )
+lilypad::WlSurface *wlserver_surface_to_main_surface( lilypad::WlSurface *pSurface )
 {
 	if ( !pSurface )
 		return nullptr;
@@ -3376,7 +3586,7 @@ struct wlr_surface *wlserver_surface_to_main_surface( struct wlr_surface *pSurfa
 
 	if ( pInfo->x11_surface )
 	{
-		wlr_surface *pMain = pInfo->x11_surface->main_surface.load();
+		lilypad::WlSurface *pMain = pInfo->x11_surface->main_surface.load();
 		if ( pMain )
 			pSurface = pMain;
 	}
@@ -3384,7 +3594,7 @@ struct wlr_surface *wlserver_surface_to_main_surface( struct wlr_surface *pSurfa
 	return pSurface;
 }
 
-struct wlr_surface *wlserver_surface_to_override_surface( struct wlr_surface *pSurface )
+lilypad::WlSurface *wlserver_surface_to_override_surface( lilypad::WlSurface *pSurface )
 {
 	if ( !pSurface )
 		return nullptr;
@@ -3395,7 +3605,7 @@ struct wlr_surface *wlserver_surface_to_override_surface( struct wlr_surface *pS
 
 	if ( pInfo->x11_surface )
 	{
-		wlr_surface *pOverride = pInfo->x11_surface->override_surface.load();
+		lilypad::WlSurface *pOverride = pInfo->x11_surface->override_surface.load();
 		if ( pOverride )
 			pSurface = pOverride;
 	}
@@ -3403,7 +3613,7 @@ struct wlr_surface *wlserver_surface_to_override_surface( struct wlr_surface *pS
 	return pSurface;
 }
 
-std::pair<int, int> wlserver_get_surface_extent( struct wlr_surface *pSurface )
+std::pair<int, int> wlserver_get_surface_extent( lilypad::WlSurface *pSurface )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -3412,7 +3622,7 @@ std::pair<int, int> wlserver_get_surface_extent( struct wlr_surface *pSurface )
 	if ( !pSurface )
 		return std::make_pair( g_nNestedWidth, g_nNestedHeight );
 
-	return std::make_pair( pSurface->current.width, pSurface->current.height );
+	return std::make_pair( pSurface->GetWidth(), pSurface->GetHeight() );
 }
 
 bool ShouldDrawCursor();
@@ -3432,12 +3642,12 @@ bool wlserver_input_held()
 {
 	assert( wlserver_is_command_thread() );
 
-	return wlserver.wlr.seat->pointer_state.button_count > 0 || !wlserver.touch_down_ids.empty();
+	return wlserver.seat->GetPointerButtonCount() > 0 || !wlserver.touch_down_ids.empty();
 }
 
 // Xwayland adds the window origin to the pointer position, so a dragging
 // client reads its own moves back as motion. Subtract them until the press ends.
-void wlserver_drag_anchor_move( struct wlr_surface *surface, int x, int y, int base_x, int base_y )
+void wlserver_drag_anchor_move( lilypad::WlSurface *surface, int x, int y, int base_x, int base_y )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -3468,7 +3678,7 @@ static void wlserver_drag_anchor_apply( double &x, double &y )
 }
 
 // The dragged surface is gone, drop the anchor and let the focus pass re-place.
-static void wlserver_drag_anchor_forget( struct wlr_surface *surface )
+static void wlserver_drag_anchor_forget( lilypad::WlSurface *surface )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -3536,7 +3746,13 @@ static CursorExtents_t wlserver_get_cursor_extents()
 	CursorExtents_t extents{ 0.0, 0.0, double( nWidth ), double( nHeight ) };
 
 	bool bOverlayInput = std::any_of( wlserver.pointer_overlays.begin(), wlserver.pointer_overlays.end(),
-		[]( struct wlr_surface *pOverlay ) { return pixman_region32_not_empty( &pOverlay->input_region ); } );
+		[]( lilypad::WlSurface *pOverlay )
+		{
+			if ( !pOverlay->GetEffectiveInputRegion().IsEmpty() || !pOverlay->GetCurrentSubsurfacesAbove().empty() )
+				return true;
+			lilypad::WlrLayerSurfaceV1 *pLayer = lilypad::WlrLayerSurfaceV1::TryFromSurface( pOverlay );
+			return pLayer && !pLayer->GetPopups().empty();
+		} );
 	if ( bOverlayInput && focusedWindowScaleX != 0.0f && focusedWindowScaleY != 0.0f )
 	{
 		extents.flMinX = std::min( extents.flMinX, double( focusedWindowOffsetX ) * focusedWindowScaleX );
@@ -3555,26 +3771,34 @@ static void wlserver_clampcursor()
 	wlserver.mouse_surface_cursory = std::clamp( wlserver.mouse_surface_cursory, extents.flMinY, std::max( extents.flMaxY - 1.0, extents.flMinY ) );
 }
 
-static struct wlr_surface *wlserver_pointer_surface_at( struct wlr_surface *surface, double x, double y, double *sx, double *sy )
+static lilypad::WlSurface *wlserver_child_at( lilypad::WlSurface *root, double x, double y, double *sx, double *sy )
 {
-	if ( !surface )
+	return gamescope::WaylandServer::ChildSurfaceAt( root, x, y, sx, sy, []( lilypad::WlSurface *child )
+	{
+		auto *info = get_wl_surface_info( child );
+		return info && !info->childLayerSkipped;
+	} );
+}
+
+static lilypad::WlSurface *wlserver_pointer_surface_at( lilypad::WlSurface *surface, double x, double y, double *sx, double *sy )
+{
+	if ( !surface || !surface->IsAlive() )
 		return nullptr;
 
-	if ( struct wlr_xdg_surface *xdg_surface = wlr_xdg_surface_try_from_wlr_surface( surface ) )
-		if ( struct wlr_surface *hit = wlr_xdg_surface_popup_surface_at( xdg_surface, x, y, sx, sy ) )
-			return hit;
+	if ( lilypad::WlSurface *hit = wlserver_child_at( surface, x, y, sx, sy ) )
+		return hit;
 
 	*sx = x;
 	*sy = y;
 	return surface;
 }
 
-static bool wlserver_is_pointer_overlay( struct wlr_surface *pSurface )
+static bool wlserver_is_pointer_overlay( lilypad::WlSurface *pSurface )
 {
 	return std::find( wlserver.pointer_overlays.begin(), wlserver.pointer_overlays.end(), pSurface ) != wlserver.pointer_overlays.end();
 }
 
-static std::pair<int32_t, int32_t> wlserver_layer_position( struct wlr_surface *pSurface )
+static std::pair<int32_t, int32_t> wlserver_layer_position( lilypad::WlSurface *pSurface )
 {
 	wlserver_wl_surface_info *pInfo = pSurface ? get_wl_surface_info( pSurface ) : nullptr;
 	if ( !pInfo || !pInfo->xdg_surface || !pInfo->xdg_surface->layer_surface )
@@ -3582,7 +3806,7 @@ static std::pair<int32_t, int32_t> wlserver_layer_position( struct wlr_surface *
 	return { pInfo->xdg_surface->nLayerX.load(), pInfo->xdg_surface->nLayerY.load() };
 }
 
-static void wlserver_focus_to_overlay( struct wlr_surface *pOverlay, double x, double y, double *ox, double *oy )
+static void wlserver_focus_to_overlay( lilypad::WlSurface *pOverlay, double x, double y, double *ox, double *oy )
 {
 	auto [nLayerX, nLayerY] = wlserver_layer_position( pOverlay );
 	float flRatio, flOffsetX, flOffsetY;
@@ -3591,16 +3815,66 @@ static void wlserver_focus_to_overlay( struct wlr_surface *pOverlay, double x, d
 	*oy = ( y / focusedWindowScaleY - focusedWindowOffsetY - flOffsetY ) / flRatio - nLayerY;
 }
 
-static struct wlr_surface *wlserver_overlay_hit( double x, double y, double *sx, double *sy )
+static lilypad::WlSurface *wlserver_pointer_ancestor( lilypad::WlSurface *pSurface, lilypad::WlSurface *ancestor, double *ox, double *oy )
+{
+	double flOffsetX = 0.0;
+	double flOffsetY = 0.0;
+	for ( lilypad::WlSurface *cur = pSurface; cur; )
+	{
+		if ( ancestor ? cur == ancestor : wlserver_is_pointer_overlay( cur ) )
+		{
+			if ( ox )
+				*ox = flOffsetX;
+			if ( oy )
+				*oy = flOffsetY;
+			return cur;
+		}
+
+		if ( lilypad::WlSubsurface *pSub = lilypad::WlSubsurface::TryFromSurface( cur ) )
+		{
+			flOffsetX += pSub->GetX();
+			flOffsetY += pSub->GetY();
+			cur = pSub->GetParent();
+		}
+		else if ( lilypad::XdgPopup *pPopup = lilypad::XdgPopup::TryFromSurface( cur ) )
+		{
+			double px = 0.0;
+			double py = 0.0;
+			pPopup->GetPosition( &px, &py );
+			flOffsetX += px;
+			flOffsetY += py;
+			cur = pPopup->GetParentSurface();
+		}
+		else
+		{
+			break;
+		}
+	}
+
+	return nullptr;
+}
+
+static lilypad::WlSurface *wlserver_find_pointer_overlay( lilypad::WlSurface *pSurface, double *ox, double *oy )
+{
+	return wlserver_pointer_ancestor( pSurface, nullptr, ox, oy );
+}
+
+static lilypad::WlSurface *wlserver_overlay_hit( double x, double y, double *sx, double *sy )
 {
 	if ( wlserver.pointer_overlays.empty() || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
 		return nullptr;
 
-	for ( struct wlr_surface *pOverlay : wlserver.pointer_overlays )
+	for ( lilypad::WlSurface *pOverlay : wlserver.pointer_overlays )
 	{
+		if ( !pOverlay->IsAlive() )
+			continue;
 		double flOverlayX, flOverlayY;
 		wlserver_focus_to_overlay( pOverlay, x, y, &flOverlayX, &flOverlayY );
-		if ( pixman_region32_contains_point( &pOverlay->input_region, int( floor( flOverlayX ) ), int( floor( flOverlayY ) ), nullptr ) )
+
+		if ( lilypad::WlSurface *hit = wlserver_child_at( pOverlay, flOverlayX, flOverlayY, sx, sy ) )
+			return hit;
+
+		if ( pOverlay->GetEffectiveInputRegion().ContainsPoint( int32_t( floor( flOverlayX ) ), int32_t( floor( flOverlayY ) ) ) )
 		{
 			*sx = flOverlayX;
 			*sy = flOverlayY;
@@ -3611,15 +3885,22 @@ static struct wlr_surface *wlserver_overlay_hit( double x, double y, double *sx,
 	return nullptr;
 }
 
-static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, double *sx, double *sy )
+static lilypad::WlSurface *wlserver_pointer_overlay_at( double x, double y, double *sx, double *sy )
 {
 	// Crossing an overlay must not move an active drag to another surface.
 	if ( wlserver_input_held() )
 	{
-		struct wlr_surface *pFocused = wlserver.wlr.seat->pointer_state.focused_surface;
-		if ( !wlserver_is_pointer_overlay( pFocused ) || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+		lilypad::WlSurface *pFocused = wlserver.seat->GetPointerFocus();
+		if ( !pFocused || !pFocused->IsAlive() )
 			return nullptr;
-		wlserver_focus_to_overlay( pFocused, x, y, sx, sy );
+		double flChildX = 0.0;
+		double flChildY = 0.0;
+		lilypad::WlSurface *pOverlay = wlserver_find_pointer_overlay( pFocused, &flChildX, &flChildY );
+		if ( !pOverlay || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+			return nullptr;
+		wlserver_focus_to_overlay( pOverlay, x, y, sx, sy );
+		*sx -= flChildX;
+		*sy -= flChildY;
 		return pFocused;
 	}
 
@@ -3627,13 +3908,13 @@ static struct wlr_surface *wlserver_pointer_overlay_at( double x, double y, doub
 }
 
 // Remember the clicked overlay so keyboard focus survives pointer motion.
-static void wlserver_note_press( struct wlr_surface *pSurface )
+static void wlserver_note_press( lilypad::WlSurface *pSurface )
 {
 	// Presses on Steam's overlay must not take the keyboard from a clicked overlay.
 	if ( wlserver.steam_overlay_has_input )
 		return;
 
-	struct wlr_surface *pClicked = wlserver_is_pointer_overlay( pSurface ) ? pSurface : nullptr;
+	lilypad::WlSurface *pClicked = wlserver_find_pointer_overlay( pSurface );
 	if ( wlserver.clicked_overlay == pClicked )
 		return;
 
@@ -3642,9 +3923,9 @@ static void wlserver_note_press( struct wlr_surface *pSurface )
 	nudge_steamcompmgr();
 }
 
-static struct wlr_surface *wlserver_pointer_target( double x, double y, double *sx, double *sy )
+static lilypad::WlSurface *wlserver_pointer_target( double x, double y, double *sx, double *sy )
 {
-	if ( struct wlr_surface *pOverlay = wlserver_pointer_overlay_at( x, y, sx, sy ) )
+	if ( lilypad::WlSurface *pOverlay = wlserver_pointer_overlay_at( x, y, sx, sy ) )
 		return pOverlay;
 
 	auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
@@ -3652,10 +3933,22 @@ static struct wlr_surface *wlserver_pointer_target( double x, double y, double *
 	y = std::clamp( y, 0.0, double( std::max( nHeight - 1, 0 ) ) );
 	// Anchor after clamping since anchored positions can leave the bounds.
 	wlserver_drag_anchor_apply( x, y );
+
+	if ( wlserver.mouse_focus_surface && wlserver.seat->GetPointerButtonCount() )
+	{
+		auto *focus = wlserver.seat->GetPointerFocus();
+		double ox, oy;
+		if ( wlserver_pointer_ancestor( focus, wlserver.mouse_focus_surface, &ox, &oy ) )
+		{
+			*sx = x - ox;
+			*sy = y - oy;
+			return focus;
+		}
+	}
 	return wlserver_pointer_surface_at( wlserver.mouse_focus_surface, x, y, sx, sy );
 }
 
-static void wlserver_refresh_pointer_target()
+void wlserver_refresh_pointer_target()
 {
 	if ( !wlserver.mouse_focus_surface || wlserver_input_held() )
 		return;
@@ -3664,22 +3957,38 @@ static void wlserver_refresh_pointer_target()
 	double flCursorY = wlserver.mouse_surface_cursory;
 
 	// A locked pointer is drawn at its hint.
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	if ( pConstraint && pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
-		 pConstraint->current.cursor_hint.enabled && pConstraint->surface == wlserver.mouse_focus_surface )
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	bool bLocked = pConstraint && pConstraint->GetType() == lilypad::PointerConstraintType::Locked;
+	if ( bLocked && pConstraint->GetCurrent().cursorHint.enabled && pConstraint->GetSurface() == wlserver.mouse_focus_surface )
 	{
-		flCursorX = pConstraint->current.cursor_hint.x;
-		flCursorY = pConstraint->current.cursor_hint.y;
+		flCursorX = pConstraint->GetCurrent().cursorHint.x;
+		flCursorY = pConstraint->GetCurrent().cursorHint.y;
 	}
 
 	double sx, sy;
-	struct wlr_surface *focus = wlserver_pointer_target( flCursorX, flCursorY, &sx, &sy );
-	if ( focus && focus != wlserver.wlr.seat->pointer_state.focused_surface )
+	lilypad::WlSurface *focus = wlserver_pointer_target( flCursorX, flCursorY, &sx, &sy );
+	if ( focus && focus == wlserver.seat->GetPointerFocus() )
 	{
-		// Keep the cursor where it was drawn when another surface takes the pointer.
-		wlserver.mouse_surface_cursorx = flCursorX;
-		wlserver.mouse_surface_cursory = flCursorY;
+		// Skip locked pointers and mouse_focus_surface so refresh won't violate locks or undo wlserver_fake_mouse_pos().
+		if ( !bLocked && focus != wlserver.mouse_focus_surface &&
+		     ( wl_fixed_from_double( wlserver.seat->GetPointerX() ) != wl_fixed_from_double( sx ) ||
+		       wl_fixed_from_double( wlserver.seat->GetPointerY() ) != wl_fixed_from_double( sy ) ) )
+		{
+			wlserver.seat->PointerMotion( uint32_t( get_time_in_nanos() / 1'000'000 ), sx, sy );
+			wlserver.seat->PointerFrame();
+		}
+		return;
 	}
+
+	if ( !focus )
+	{
+		wlserver.seat->PointerClearFocus();
+		return;
+	}
+
+	// Keep the cursor where it was drawn when another surface takes the pointer.
+	wlserver.mouse_surface_cursorx = flCursorX;
+	wlserver.mouse_surface_cursory = flCursorY;
 	wlserver_update_pointer_focus( focus, sx, sy );
 }
 
@@ -3687,10 +3996,10 @@ std::pair<int, int> wlserver_get_layer_space()
 {
 	// Native clients only see server 0's wl_output.
 	gamescope_xwayland_server_t *pServer = wlserver_get_xwayland_server( 0 );
-	struct wlr_output *pOutput = pServer ? pServer->get_output() : nullptr;
-	if ( !pOutput || pOutput->width <= 0 || pOutput->height <= 0 )
+	lilypad::WaylandOutput *pOutput = pServer ? pServer->get_output() : nullptr;
+	if ( !pOutput || pOutput->GetMode().width <= 0 || pOutput->GetMode().height <= 0 )
 		return { g_nNestedWidth, g_nNestedHeight };
-	return { pOutput->width, pOutput->height };
+	return { pOutput->GetMode().width, pOutput->GetMode().height };
 }
 
 void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flRatio, float &flOffsetX, float &flOffsetY )
@@ -3709,7 +4018,7 @@ void wlserver_refresh_overlay_pointer_target()
 		wlserver_refresh_pointer_target();
 }
 
-void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays )
+void wlserver_set_pointer_overlays( std::vector<lilypad::WlSurface *> overlays )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -3720,31 +4029,31 @@ void wlserver_set_pointer_overlays( std::vector<struct wlr_surface *> overlays )
 	wlserver_refresh_pointer_target();
 }
 
-static void wlserver_update_pointer_focus( struct wlr_surface *surface, double sx, double sy )
+static void wlserver_update_pointer_focus( lilypad::WlSurface *surface, double sx, double sy )
 {
-	if ( !surface || wlserver.wlr.seat->pointer_state.focused_surface == surface )
+	if ( !surface || wlserver.seat->GetPointerFocus() == surface )
 		return;
 
-	wlr_seat_pointer_notify_enter( wlserver.wlr.seat, surface, sx, sy );
+	wlserver.seat->PointerEnter( surface, sx, sy );
 	wlserver_update_client_cursor_active();
 
 	// The old constraint's hint is in the previous surface's coordinates.
 	wlserver_constrain_cursor( wlserver_kb_focus_constraint(), false );
 }
 
-void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y /* = 0 */ )
+void wlserver_mousefocus( lilypad::WlSurface *surface, int x /* = 0 */, int y /* = 0 */ )
 {
 	assert( wlserver_is_command_thread() );
 
-	if ( wlserver.mouse_focus_surface == wlrsurface )
+	if ( wlserver.mouse_focus_surface == surface )
 	{
 		wlserver_clampcursor();
 	}
 	else
 	{
-		wlserver.mouse_focus_surface = wlrsurface;
+		wlserver.mouse_focus_surface = surface;
 
-		auto [nWidth, nHeight] = wlserver_get_surface_extent( wlrsurface );
+		auto [nWidth, nHeight] = wlserver_get_surface_extent( surface );
 
 		if ( x < nWidth && y < nHeight )
 		{
@@ -3760,7 +4069,7 @@ void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x /* = 0 */, int y
 
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
-	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
+	lilypad::WlSurface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 
 	wlserver_oncursorevent();
 	wlserver_update_pointer_focus( focus, sx, sy );
@@ -3771,9 +4080,9 @@ void wlserver_clear_dropdowns()
 	wlserver.current_dropdown_surfaces.clear();
 }
 
-void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY )
+void wlserver_notify_dropdown( lilypad::WlSurface *surface, int nX, int nY )
 {
-	wlserver.current_dropdown_surfaces[wlrsurface] = std::make_pair( nX, nY );
+	wlserver.current_dropdown_surfaces[surface] = std::make_pair( nX, nY );
 }
 
 void wlserver_mousehide()
@@ -3786,29 +4095,22 @@ void wlserver_mousehide()
 	}
 }
 
-struct GamescopePointerConstraint
-{
-	struct wlr_pointer_constraint_v1 *pConstraint = nullptr;
-
-	struct wl_listener set_region{};
-	struct wl_listener destroy{};
-};
-
 static void wlserver_warp_to_constraint_hint()
 {
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	
-	if (pConstraint->current.cursor_hint.enabled)
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+
+	if ( pConstraint && pConstraint->GetCurrent().cursorHint.enabled )
 	{
-		double sx = pConstraint->current.cursor_hint.x;
-		double sy = pConstraint->current.cursor_hint.y;
+		double sx = pConstraint->GetCurrent().cursorHint.x;
+		double sy = pConstraint->GetCurrent().cursorHint.y;
 
 		if ( wlserver.mouse_surface_cursorx == sx && wlserver.mouse_surface_cursory == sy )
 			return;
 
 		wlserver.mouse_surface_cursorx = sx;
 		wlserver.mouse_surface_cursory = sy;
-		wlr_seat_pointer_warp( wlserver.wlr.seat, sx, sy );
+		if ( wlserver.seat )
+			wlserver.seat->PointerWarp( sx, sy );
 
 		uint64_t ulNow = get_time_in_nanos();
 		static uint32_t s_unSyntheticMoveCount = 0;
@@ -3837,27 +4139,29 @@ static void wlserver_warp_to_constraint_hint()
 
 static void wlserver_update_cursor_constraint()
 {
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	pixman_region32_t *pRegion = &pConstraint->region;
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	const lilypad::Region &region = pConstraint->GetEffectiveRegion();
 
-	if ( wlserver.mouse_constraint_requires_warp && pConstraint->surface )
+	if ( wlserver.mouse_constraint_requires_warp && pConstraint->GetSurface() )
 	{
 		wlserver.mouse_constraint_requires_warp = false;
 
 		wlserver_warp_to_constraint_hint();
 
-		if (!pixman_region32_contains_point(pRegion, floor(wlserver.mouse_surface_cursorx), floor(wlserver.mouse_surface_cursory), NULL))
+		if ( !region.ContainsPoint( static_cast<int32_t>( floor( wlserver.mouse_surface_cursorx ) ),
+		                            static_cast<int32_t>( floor( wlserver.mouse_surface_cursory ) ) ) )
 		{
-			int nboxes;
-			pixman_box32_t *boxes = pixman_region32_rectangles(pRegion, &nboxes);
-			if ( nboxes )
+			std::span<const lilypad::Box> boxes = region.GetRectangles();
+			if ( !boxes.empty() )
 			{
 				double flBestDistSqr = DBL_MAX;
-				int nBestBox = 0;
-				for ( int i = 0; i < nboxes; i++ )
+				size_t nBestBox = 0;
+				for ( size_t i = 0; i < boxes.size(); i++ )
 				{
-					double cx = std::clamp<double>( wlserver.mouse_surface_cursorx, boxes[i].x1, boxes[i].x2 );
-					double cy = std::clamp<double>( wlserver.mouse_surface_cursory, boxes[i].y1, boxes[i].y2 );
+					double maxX = std::nextafter( double( boxes[i].x2 ), double( boxes[i].x1 ) );
+					double maxY = std::nextafter( double( boxes[i].y2 ), double( boxes[i].y1 ) );
+					double cx = std::clamp<double>( wlserver.mouse_surface_cursorx, boxes[i].x1, maxX );
+					double cy = std::clamp<double>( wlserver.mouse_surface_cursory, boxes[i].y1, maxY );
 					double dx = cx - wlserver.mouse_surface_cursorx;
 					double dy = cy - wlserver.mouse_surface_cursory;
 					double flDistSqr = dx * dx + dy * dy;
@@ -3868,53 +4172,54 @@ static void wlserver_update_cursor_constraint()
 					}
 				}
 
-				wlserver.mouse_surface_cursorx = std::clamp<double>( wlserver.mouse_surface_cursorx, boxes[nBestBox].x1, boxes[nBestBox].x2);
-				wlserver.mouse_surface_cursory = std::clamp<double>( wlserver.mouse_surface_cursory, boxes[nBestBox].y1, boxes[nBestBox].y2);
+				double maxX = std::nextafter( double( boxes[nBestBox].x2 ), double( boxes[nBestBox].x1 ) );
+				double maxY = std::nextafter( double( boxes[nBestBox].y2 ), double( boxes[nBestBox].y1 ) );
+				wlserver.mouse_surface_cursorx = std::clamp<double>( wlserver.mouse_surface_cursorx, boxes[nBestBox].x1, maxX );
+				wlserver.mouse_surface_cursory = std::clamp<double>( wlserver.mouse_surface_cursory, boxes[nBestBox].y1, maxY );
 
-				wlr_seat_pointer_warp( wlserver.wlr.seat, wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
+				if ( wlserver.seat )
+					wlserver.seat->PointerWarp( wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
 			}
 		}
 	}
 
-	if (pConstraint->type == WLR_POINTER_CONSTRAINT_V1_CONFINED)
-		pixman_region32_copy(&wlserver.confine, pRegion);
+	if ( pConstraint->GetType() == lilypad::PointerConstraintType::Confined )
+		wlserver.confine = region;
 	else
-		pixman_region32_clear(&wlserver.confine);
+		wlserver.confine.Clear();
 }
 
-static struct wlr_pointer_constraint_v1 *wlserver_kb_focus_constraint()
+static lilypad::PointerConstraintV1 *wlserver_kb_focus_constraint()
 {
-	struct wlr_surface *pKbSurface = wlserver.kb_focus_surface;
-	struct wlr_surface *pMouseSurface = wlserver.wlr.seat->pointer_state.focused_surface;
+	lilypad::WlSurface *pKbSurface = wlserver.kb_focus_surface;
+	lilypad::WlSurface *pMouseSurface = wlserver.seat->GetPointerFocus();
 	if ( !pMouseSurface )
 		pMouseSurface = wlserver.mouse_focus_surface;
 	if ( !pKbSurface )
 		return nullptr;
-	if ( pMouseSurface && wl_resource_get_client( pMouseSurface->resource ) != wl_resource_get_client( pKbSurface->resource ) )
+	if ( pMouseSurface && pMouseSurface->GetClient() != pKbSurface->GetClient() )
 		return nullptr;
-	return wlr_pointer_constraints_v1_constraint_for_surface( wlserver.constraints, pKbSurface, wlserver.wlr.seat );
+	return wlserver.constraints ? wlserver.constraints->ConstraintForSurface( pKbSurface, wlserver.seat.get() ) : nullptr;
 }
 
-static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewConstraint, bool bWarpToHint )
+static void wlserver_constrain_cursor( lilypad::PointerConstraintV1 *pNewConstraint, bool bWarpToHint )
 {
-	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
+	lilypad::PointerConstraintV1 *pOldConstraint = wlserver.GetCursorConstraint();
 
 	if ( pOldConstraint == pNewConstraint )
 		return;
 
-	if ( pOldConstraint )
-	{
-		if ( !pNewConstraint && bWarpToHint )
-			wlserver_warp_to_constraint_hint();
-
-		wlr_pointer_constraint_v1_send_deactivated( pOldConstraint );
-	}
+	if ( pOldConstraint && !pNewConstraint && bWarpToHint )
+		wlserver_warp_to_constraint_hint();
 
 	wlserver.SetMouseConstraint( pNewConstraint );
 
+	if ( pOldConstraint )
+		pOldConstraint->SendDeactivated();
+
 	if ( !pNewConstraint )
 	{
-		pixman_region32_clear( &wlserver.confine );
+		wlserver.confine.Clear();
 		return;
 	}
 
@@ -3922,72 +4227,26 @@ static void wlserver_constrain_cursor( struct wlr_pointer_constraint_v1 *pNewCon
 
 	wlserver_update_cursor_constraint();
 
-	wlr_pointer_constraint_v1_send_activated( pNewConstraint );
-}
-
-static void handle_pointer_constraint_set_region(struct wl_listener *listener, void *data)
-{
-	GamescopePointerConstraint *pGamescopeConstraint = wl_container_of(listener, pGamescopeConstraint, set_region);
-
-	// If the region has been updated, we might need to warp again next commit.
-	if ( pGamescopeConstraint->pConstraint == wlserver.GetCursorConstraint() )
-		wlserver.mouse_constraint_requires_warp = true;
-}
-
-void handle_constraint_destroy(struct wl_listener *listener, void *data)
-{
-	GamescopePointerConstraint *pGamescopeConstraint = wl_container_of(listener, pGamescopeConstraint, destroy);
-
-	wl_list_remove(&pGamescopeConstraint->set_region.link);
-	wl_list_remove(&pGamescopeConstraint->destroy.link);
-
-	struct wlr_pointer_constraint_v1 *pCurrentConstraint = wlserver.GetCursorConstraint();
-	if ( pCurrentConstraint == pGamescopeConstraint->pConstraint )
-	{
-		wlserver_warp_to_constraint_hint();
-
-		wlserver.SetMouseConstraint( nullptr );
-		pixman_region32_clear( &wlserver.confine );
-	}
-
-	delete pGamescopeConstraint;
-}
-
-static void handle_pointer_constraint(struct wl_listener *listener, void *data)
-{
-	struct wlr_pointer_constraint_v1 *pConstraint = (struct wlr_pointer_constraint_v1 *) data;
-
-	GamescopePointerConstraint *pGamescopeConstraint = new GamescopePointerConstraint;
-	pGamescopeConstraint->pConstraint = pConstraint;
-
-	pGamescopeConstraint->set_region.notify = handle_pointer_constraint_set_region;
-	wl_signal_add(&pConstraint->events.set_region, &pGamescopeConstraint->set_region);
-
-	pGamescopeConstraint->destroy.notify = handle_constraint_destroy;
-	wl_signal_add(&pConstraint->events.destroy, &pGamescopeConstraint->destroy);
-
-	if ( pConstraint == wlserver_kb_focus_constraint() )
-		wlserver_constrain_cursor(pConstraint);
+	pNewConstraint->SendActivated();
 }
 
 static bool wlserver_apply_constraint( double *dx, double *dy )
 {
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
 
 	if ( pConstraint )
 	{
-		if ( pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED )
+		if ( pConstraint->GetType() == lilypad::PointerConstraintType::Locked )
 			return false;
 
-		// wlroots >= 0.19 leaves constraint->region empty until the first commit after a regionless confine
-		if ( pixman_region32_empty( &wlserver.confine ) )
+		if ( wlserver.confine.IsEmpty() )
 			return true;
 
 		double sx = wlserver.mouse_surface_cursorx;
 		double sy = wlserver.mouse_surface_cursory;
 
 		double sx_confined, sy_confined;
-		if ( !wlr_region_confine( &wlserver.confine, sx, sy, sx + *dx, sy + *dy, &sx_confined, &sy_confined ) )
+		if ( !wlserver.confine.Confine( sx, sy, sx + *dx, sy + *dy, sx_confined, sy_confined ) )
 			return false;
 
 		*dx = sx_confined - sx;
@@ -4011,7 +4270,7 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 
 	if ( !wlserver_apply_constraint( &dx, &dy ) )
 	{
-		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+		wlserver.seat->PointerFrame();
 		return;
 	}
 
@@ -4028,15 +4287,15 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
 
-	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
-	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
+	lilypad::PointerConstraintV1 *pOldConstraint = wlserver.GetCursorConstraint();
+	lilypad::WlSurface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
 
 	// A lock activated by entering the surface sends no motion.
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED )
-		wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
-	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->GetType() != lilypad::PointerConstraintType::Locked )
+		wlserver.seat->PointerMotion( time, sx, sy );
+	wlserver.seat->PointerFrame();
 }
 
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
@@ -4057,22 +4316,22 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
 	double sx = wlserver.mouse_surface_cursorx;
 	double sy = wlserver.mouse_surface_cursory;
 
-	struct wlr_pointer_constraint_v1 *pOldConstraint = wlserver.GetCursorConstraint();
-	struct wlr_surface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
+	lilypad::PointerConstraintV1 *pOldConstraint = wlserver.GetCursorConstraint();
+	lilypad::WlSurface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
 	wlserver_update_pointer_focus( focus, sx, sy );
 
 	// A lock activated by entering the surface sends no motion.
-	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED )
-		wlr_seat_pointer_notify_motion( wlserver.wlr.seat, time, sx, sy );
-	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->GetType() != lilypad::PointerConstraintType::Locked )
+		wlserver.seat->PointerMotion( time, sx, sy );
+	wlserver.seat->PointerFrame();
 }
 
 void wlserver_fake_mouse_pos( double x, double y )
 {
 	// Fake a pos for eg. hiding true cursor state from Steam.
-	wlr_seat_pointer_notify_motion( wlserver.wlr.seat, 0, x, y );
-	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+	wlserver.seat->PointerMotion( 0, x, y );
+	wlserver.seat->PointerFrame();
 }
 
 void wlserver_mousebutton( int button, bool press, uint32_t time )
@@ -4080,14 +4339,14 @@ void wlserver_mousebutton( int button, bool press, uint32_t time )
 	assert( wlserver_is_command_thread() );
 
 	if ( press )
-		wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
+		wlserver_note_press( wlserver.seat->GetPointerFocus() );
 
 	wlserver.bCursorHidden = !wlserver.bCursorHasImage;
 
 	wlserver_oncursorevent();
 
-	wlr_seat_pointer_notify_button( wlserver.wlr.seat, time, button, press ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED );
-	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+	wlserver.seat->PointerButton( time, button, press );
+	wlserver.seat->PointerFrame();
 	wlserver_drag_anchor_release();
 
 	// Apply any re-route the press held back.
@@ -4099,19 +4358,20 @@ void wlserver_mousewheel( double flX, double flY, uint32_t time )
 {
 	assert( wlserver_is_command_thread() );
 
-	wlr_seat_pointer_notify_axis( wlserver.wlr.seat, time, WL_POINTER_AXIS_HORIZONTAL_SCROLL, flX, flX * WLR_POINTER_AXIS_DISCRETE_STEP, WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL );
-	wlr_seat_pointer_notify_axis( wlserver.wlr.seat, time, WL_POINTER_AXIS_VERTICAL_SCROLL, flY, flY * WLR_POINTER_AXIS_DISCRETE_STEP, WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL );
-	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+	wlserver.seat->PointerAxis( time, WL_POINTER_AXIS_HORIZONTAL_SCROLL, flX, static_cast<int32_t>( flX * 120 ), WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL );
+	wlserver.seat->PointerAxis( time, WL_POINTER_AXIS_VERTICAL_SCROLL, flY, static_cast<int32_t>( flY * 120 ), WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL );
+	wlserver.seat->PointerFrame();
 }
 
-void wlserver_send_frame_done( struct wlr_surface *surf, const struct timespec *when )
+void wlserver_send_frame_done( lilypad::WlSurface *surf, const struct timespec *when )
 {
 	assert( wlserver_is_command_thread() );
 
-	wlr_surface_send_frame_done( surf, when );
+	uint32_t uTimeMs = static_cast<uint32_t>( when->tv_sec * 1000ll + when->tv_nsec / 1'000'000ll );
+	surf->SendFrameDone( uTimeMs );
 }
 
-bool wlserver_surface_is_async( struct wlr_surface *surf )
+bool wlserver_surface_is_async( lilypad::WlSurface *surf )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -4132,7 +4392,7 @@ bool wlserver_surface_is_async( struct wlr_surface *surf )
 	return false;
 }
 
-bool wlserver_surface_is_fifo( struct wlr_surface *surf )
+bool wlserver_surface_is_fifo( lilypad::WlSurface *surf )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -4150,7 +4410,7 @@ bool wlserver_surface_is_fifo( struct wlr_surface *surf )
 
 static std::shared_ptr<wlserver_vk_swapchain_feedback> s_NullFeedback;
 
-const std::shared_ptr<wlserver_vk_swapchain_feedback>& wlserver_surface_swapchain_feedback( struct wlr_surface *surf )
+const std::shared_ptr<wlserver_vk_swapchain_feedback>& wlserver_surface_swapchain_feedback( lilypad::WlSurface *surf )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -4227,19 +4487,42 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
-			double sx, sy;
-			struct wlr_touch_point *pPoint = wlr_seat_touch_get_point( wlserver.wlr.seat, touch_id );
-			if ( wlserver.touch_overlay_ids.count( touch_id ) && pPoint )
-				wlserver_focus_to_overlay( pPoint->surface, tx, ty, &sx, &sy );
-			else
+			lilypad::WlSurface *pTouchSurface = wlserver.seat->GetTouchSurface( touch_id );
+			if ( pTouchSurface )
 			{
-				auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
-				sx = clamp( tx, 0.0, nWidth - 0.1 );
-				sy = clamp( ty, 0.0, nHeight - 0.1 );
-				wlserver_drag_anchor_apply( sx, sy );
+				double sx, sy;
+				bool bMapped = false;
+				if ( wlserver.touch_overlay_ids.count( touch_id ) )
+				{
+					double flChildX = 0.0, flChildY = 0.0;
+					lilypad::WlSurface *pOverlay = wlserver_find_pointer_overlay( pTouchSurface, &flChildX, &flChildY );
+					if ( pOverlay && focusedWindowScaleX != 0.0f && focusedWindowScaleY != 0.0f )
+					{
+						wlserver_focus_to_overlay( pOverlay, tx, ty, &sx, &sy );
+						sx -= flChildX;
+						sy -= flChildY;
+						bMapped = true;
+					}
+				}
+				else
+				{
+					auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
+					sx = clamp( tx, 0.0, nWidth - 0.1 );
+					sy = clamp( ty, 0.0, nHeight - 0.1 );
+					wlserver_drag_anchor_apply( sx, sy );
+					double ox, oy;
+					if ( wlserver_pointer_ancestor( pTouchSurface, wlserver.mouse_focus_surface, &ox, &oy ) )
+					{
+						sx -= ox;
+						sy -= oy;
+						bMapped = true;
+					}
+				}
+				if ( bMapped )
+					wlserver.seat->TouchMotion( time, touch_id, sx, sy );
 			}
-			wlr_seat_touch_notify_motion( wlserver.wlr.seat, time, touch_id, sx, sy );
 
+			// OpenVR laser hover sends touchmotion without an active touch.
 			if ( bAlwaysWarpCursor )
 				wlserver_mousewarp( tx, ty, time, false );
 		}
@@ -4288,16 +4571,16 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
 			double sx = tx, sy = ty;
-			struct wlr_surface *pTarget = wlserver_overlay_hit( tx, ty, &sx, &sy );
+			lilypad::WlSurface *pTarget = wlserver_overlay_hit( tx, ty, &sx, &sy );
 			if ( pTarget )
 				wlserver.touch_overlay_ids.insert( touch_id );
 			else
 			{
-				pTarget = wlserver.mouse_focus_surface;
 				wlserver_drag_anchor_apply( sx, sy );
+				pTarget = wlserver_pointer_surface_at( wlserver.mouse_focus_surface, sx, sy, &sx, &sy );
 			}
 			wlserver_note_press( pTarget );
-			wlr_seat_touch_notify_down( wlserver.wlr.seat, pTarget, time, touch_id, sx, sy );
+			wlserver.seat->TouchDown( pTarget, time, touch_id, sx, sy );
 
 			wlserver.touch_down_ids.insert( touch_id );
 		}
@@ -4318,9 +4601,9 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 
 			if ( button != 0 && eMode < WLSERVER_BUTTON_COUNT && !wlserver.button_held[ eMode ] )
 			{
-				wlserver_note_press( wlserver.wlr.seat->pointer_state.focused_surface );
-				wlr_seat_pointer_notify_button( wlserver.wlr.seat, time, button, WL_POINTER_BUTTON_STATE_PRESSED );
-				wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+				wlserver_note_press( wlserver.seat->GetPointerFocus() );
+				wlserver.seat->PointerButton( time, button, true );
+				wlserver.seat->PointerFrame();
 
 				wlserver.button_held[ eMode ] = true;
 			}
@@ -4344,7 +4627,7 @@ void wlserver_touchup( int touch_id, uint32_t time )
 
 			if ( button != 0 )
 			{
-				wlr_seat_pointer_notify_button( wlserver.wlr.seat, time, button, WL_POINTER_BUTTON_STATE_RELEASED );
+				wlserver.seat->PointerButton( time, button, false );
 				bReleasedAny = true;
 			}
 
@@ -4354,12 +4637,12 @@ void wlserver_touchup( int touch_id, uint32_t time )
 
 	if ( bReleasedAny == true )
 	{
-		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+		wlserver.seat->PointerFrame();
 	}
 
 	if ( wlserver.touch_down_ids.count( touch_id ) > 0 )
 	{
-		wlr_seat_touch_notify_up( wlserver.wlr.seat, time, touch_id );
+		wlserver.seat->TouchUp( time, touch_id );
 		wlserver.touch_down_ids.erase( touch_id );
 		wlserver.touch_overlay_ids.erase( touch_id );
 	}
@@ -4374,7 +4657,7 @@ void wlserver_touchframe()
 {
 	assert( wlserver_is_command_thread() );
 
-	wlr_seat_touch_notify_frame( wlserver.wlr.seat );
+	wlserver.seat->TouchFrame();
 }
 
 gamescope_xwayland_server_t *wlserver_get_xwayland_server( size_t index )
@@ -4389,7 +4672,7 @@ const char *wlserver_get_wl_display_name( void )
 	return wlserver.wl_display_name;
 }
 
-static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info *surf, struct wlr_surface *wlr_surf, bool override )
+static void wlserver_x11_surface_info_set_surface( struct wlserver_x11_surface_info *surf, lilypad::WlSurface *surface, bool override )
 {
 	assert( wlserver_is_command_thread() );
 
@@ -4399,46 +4682,45 @@ static void wlserver_x11_surface_info_set_wlr( struct wlserver_x11_surface_info 
 		wl_list_init( &surf->pending_link );
 	}
 
-	wlserver_wl_surface_info *wl_surf_info = get_wl_surface_info(wlr_surf);
+	wlserver_wl_surface_info *wl_surf_info = get_wl_surface_info(surface);
 	if ( wl_surf_info->x11_surface && wl_surf_info->x11_surface != surf )
 	{
-		if ( wl_surf_info->x11_surface->override_surface == wlr_surf )
+		if ( wl_surf_info->x11_surface->override_surface == surface )
 			wl_surf_info->x11_surface->override_surface = nullptr;
-		if ( wl_surf_info->x11_surface->main_surface == wlr_surf )
+		if ( wl_surf_info->x11_surface->main_surface == surface )
 			wl_surf_info->x11_surface->main_surface = nullptr;
 	}
 	if (override)
 	{
-		if ( surf->override_surface && surf->override_surface != wlr_surf )
+		if ( surf->override_surface && surf->override_surface != surface )
 		{
 			wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->override_surface);
 			if ( wl_info && wl_info->x11_surface == surf && surf->main_surface != surf->override_surface )
 				wl_info->x11_surface = nullptr;
 		}
 
-		surf->override_surface = wlr_surf;
+		surf->override_surface = surface;
 	}
 	else
 	{
-		if ( surf->main_surface && surf->main_surface != wlr_surf )
+		if ( surf->main_surface && surf->main_surface != surface )
 		{
 			wlserver_wl_surface_info *wl_info = get_wl_surface_info(surf->main_surface);
 			if ( wl_info && wl_info->x11_surface == surf && surf->override_surface != surf->main_surface )
 				wl_info->x11_surface = nullptr;
 		}
 
-		surf->main_surface = wlr_surf;
+		surf->main_surface = surface;
 	}
 	wl_surf_info->x11_surface = surf;
 
 	for (auto it = g_PendingCommits.begin(); it != g_PendingCommits.end();)
 	{
-		if (it->surf == wlr_surf)
+		if (it->surf == surface)
 		{
 			ResListEntry_t pending = std::move( *it );
 
-			// Still have the buffer lock from before...
-			wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(wlr_surf)->x11_surface;
+			wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(surface)->x11_surface;
 			assert(wlserver_x11_surface_info);
 			assert(wlserver_x11_surface_info->xwayland_server);
 			wlserver_x11_surface_info->xwayland_server->wayland_commit( std::move( pending ) );
@@ -4474,15 +4756,16 @@ void gamescope_xwayland_server_t::set_wl_id( struct wlserver_x11_surface_info *s
 				wl_log.errorf("wlserver_x11_surface_info had bad wl_id? Oh no! %d", surf->wl_id);
 				return;
 			}
-			wlr_surface *old_wlr_surf = wlr_surface_from_resource( old_resource );
-			if (!old_wlr_surf)
+			lilypad::WlSurface *old_surf = lilypad::WlSurface::TryFromResource( old_resource );
+			if (!old_surf)
 			{
-				wl_log.errorf("wlserver_x11_surface_info wl_id's was not a wlr_surf?! Oh no! %d", surf->wl_id);
+				wl_log.errorf("wlserver_x11_surface_info wl_id's was not a wl_surface?! Oh no! %d", surf->wl_id);
 				return;
 			}
 
-			wlserver_wl_surface_info *old_surface_info = get_wl_surface_info(old_wlr_surf);
-			old_surface_info->x11_surface = nullptr;
+			wlserver_wl_surface_info *old_surface_info = get_wl_surface_info(old_surf);
+			if (old_surface_info)
+				old_surface_info->x11_surface = nullptr;
 		}
 		else
 		{
@@ -4501,10 +4784,10 @@ void gamescope_xwayland_server_t::set_wl_id( struct wlserver_x11_surface_info *s
 	struct wl_resource *resource = wl_client_get_object( xwayland_server->client, id );
 	if ( resource != nullptr )
 	{
-		struct wlr_surface *wlr_surf = wlr_surface_from_resource( resource );
+		lilypad::WlSurface *surface = lilypad::WlSurface::TryFromResource( resource );
 
-		if ( wlr_surf != nullptr )
-			wlserver_x11_surface_info_set_wlr( surf, wlr_surf, false );
+		if ( surface != nullptr )
+			wlserver_x11_surface_info_set_surface( surf, surface, false );
 	}
 }
 
@@ -4512,10 +4795,10 @@ void gamescope_xwayland_server_t::link_override( struct wlserver_x11_surface_inf
 {
 	if ( content_overrides.count( surf->x11_id ) )
 	{
-		struct wlr_surface *wlr_override_surf = content_overrides[ surf->x11_id ]->surface;
+		lilypad::WlSurface *override_surface = content_overrides[ surf->x11_id ]->surface;
 
-		if ( wlr_override_surf != nullptr )
-			wlserver_x11_surface_info_set_wlr( surf, wlr_override_surf, true );
+		if ( override_surface != nullptr )
+			wlserver_x11_surface_info_set_surface( surf, override_surface, true );
 	}
 }
 
@@ -4538,7 +4821,7 @@ void wlserver_x11_surface_info_finish( struct wlserver_x11_surface_info *surf )
 {
 	assert( wlserver_is_command_thread() );
 
-	struct wlr_surface *main_surface = surf->main_surface;
+	lilypad::WlSurface *main_surface = surf->main_surface;
 	if (main_surface)
 	{
 		surf->xwayland_server->destroy_content_override( surf, main_surface );
@@ -4548,7 +4831,7 @@ void wlserver_x11_surface_info_finish( struct wlserver_x11_surface_info *surf )
 			wl_info->x11_surface = nullptr;
 	}
 
-	struct wlr_surface *override_surface = surf->override_surface;
+	lilypad::WlSurface *override_surface = surf->override_surface;
 	if (override_surface)
 	{
 		surf->xwayland_server->destroy_content_override( surf, override_surface );
@@ -4572,13 +4855,13 @@ void wlserver_set_xwayland_server_mode( size_t idx, int w, int h, int nRefreshmH
 	if ( !server )
 		return;
 
-	struct wlr_output *output = server->get_output();
-	struct wlr_output_state *output_state = server->get_output_state();
-	wlr_output_state_set_custom_mode(output_state, w, h, nRefreshmHz );
-	if (!wlr_output_commit_state(output, output_state))
+	if ( lilypad::WaylandOutput *output = server->get_output() )
 	{
-		wl_log.errorf("Failed to commit headless output");
-		abort();
+		output->SetMode( lilypad::WaylandOutputMode{
+			.width = w,
+			.height = h,
+			.refreshmHz = nRefreshmHz,
+		} );
 	}
 
 	wl_log.infof("Updating mode for xwayland server #%zu: %dx%d@%d", idx, w, h, gamescope::ConvertmHzToHz( nRefreshmHz ) );
@@ -4633,13 +4916,6 @@ std::vector<ResListEntry_t> wlserver_non_toplevel_commit_queue()
 		commits = std::move(wlserver.non_toplevel_commit_queue);
 	}
 	return commits;
-}
-
-std::vector<NonToplevelCommit_t> &wlserver_non_toplevel_deferred_commits()
-{
-	assert( wlserver_is_command_thread() );
-
-	return wlserver.non_toplevel_deferred_commits;
 }
 
 uint32_t wlserver_make_new_xwayland_server()

@@ -1,4 +1,5 @@
 #include <Lilypad/Core/Pch.h>
+#include <Lilypad/Wayland/Core/wl_surface.h>
 #include <Lilypad/Wayland/Utils/WaylandProtocol.h>
 #include "WaylandDecls.h"
 #include "WaylandServerLegacy.h"
@@ -50,28 +51,47 @@ namespace gamescope::WaylandServer
 			Detach();
 		}
 
-		bool HasExplicitSync() const
+		bool ValidateCommit( lilypad::WlBuffer *buffer ) const
 		{
-			return m_pAcquireTimeline || m_pReleaseTimeline;
+			if ( !buffer )
+			{
+				if ( !m_pAcquireTimeline && !m_pReleaseTimeline )
+					return true;
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER,
+					"sync point without a buffer attachment" );
+			}
+			else if ( buffer->TextureRef().IsShm() )
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_UNSUPPORTED_BUFFER,
+					"explicit sync requires a DMA-BUF" );
+			else if ( !m_pAcquireTimeline )
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_ACQUIRE_POINT,
+					"missing acquire point" );
+			else if ( !m_pReleaseTimeline )
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_RELEASE_POINT,
+					"missing release point" );
+			else if ( m_pAcquireTimeline == m_pReleaseTimeline && m_ulAcquirePoint >= m_ulReleasePoint )
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_CONFLICTING_POINTS,
+					"acquire point must precede release on the same timeline" );
+			else
+				return true;
+
+			return false;
 		}
 
-		std::shared_ptr<CAcquireTimelinePoint> ExtractAcquireTimelinePoint() const
+		std::shared_ptr<CAcquireTimelinePoint> TakeAcquireTimelinePoint()
 		{
 			if ( !m_pAcquireTimeline )
 				return nullptr;
 
-			return std::make_shared<CAcquireTimelinePoint>( m_pAcquireTimeline, m_ulAcquirePoint );
+			return std::make_shared<CAcquireTimelinePoint>( std::move( m_pAcquireTimeline ), m_ulAcquirePoint );
 		}
 
-		std::shared_ptr<CReleaseTimelinePoint> ExtractReleaseTimelinePoint()
+		std::shared_ptr<CReleaseTimelinePoint> TakeReleaseTimelinePoint()
 		{
-			// Commits with no new buffer share the last point because destroying a copy would signal it.
 			if ( !m_pReleaseTimeline )
-				return m_pLastReleasePoint.lock();
+				return nullptr;
 
-			auto pReleasePoint = std::make_shared<CReleaseTimelinePoint>( std::move( m_pReleaseTimeline ), m_ulReleasePoint );
-			m_pLastReleasePoint = pReleasePoint;
-			return pReleasePoint;
+			return std::make_shared<CReleaseTimelinePoint>( std::move( m_pReleaseTimeline ), m_ulReleasePoint );
 		}
 
 		void Detach()
@@ -89,9 +109,10 @@ namespace gamescope::WaylandServer
 
 		void SetAcquirePoint( wl_resource *pWlTimeline, uint32_t uPointHi, uint32_t uPointLo )
 		{
-			if ( !pWlTimeline )
+			if ( !m_pWlSurfaceInfo )
 			{
-				m_pAcquireTimeline = nullptr;
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE,
+					"wl_surface was destroyed" );
 				return;
 			}
 
@@ -102,9 +123,10 @@ namespace gamescope::WaylandServer
 
 		void SetReleasePoint( wl_resource *pWlTimeline, uint32_t uPointHi, uint32_t uPointLo )
 		{
-			if ( !pWlTimeline )
+			if ( !m_pWlSurfaceInfo )
 			{
-				m_pReleaseTimeline = nullptr;
+				wl_resource_post_error( m_resource, WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE,
+					"wl_surface was destroyed" );
 				return;
 			}
 
@@ -121,7 +143,6 @@ namespace gamescope::WaylandServer
 
 		std::shared_ptr<CTimeline> m_pReleaseTimeline;
 		uint64_t m_ulReleasePoint = 0;
-		std::weak_ptr<CReleaseTimelinePoint> m_pLastReleasePoint;
 	};
 
 	const struct wp_linux_drm_syncobj_surface_v1_interface CLinuxDrmSyncobjSurface::Implementation =
@@ -139,8 +160,8 @@ namespace gamescope::WaylandServer
 
 		void GetSurface( uint32_t uId, wl_resource *pSurfaceResource )
 		{
-			struct wlr_surface *pWlrSurface = wlr_surface_from_resource( pSurfaceResource );
-			struct wlserver_wl_surface_info *pWlSurfaceInfo = get_wl_surface_info( pWlrSurface );
+			lilypad::WlSurface *pSurface = lilypad::WlSurface::TryFromResource( pSurfaceResource );
+			struct wlserver_wl_surface_info *pWlSurfaceInfo = get_wl_surface_info( pSurface );
 			if ( !pWlSurfaceInfo )
 			{
 				wl_client_post_implementation_error( GetClient(), "No wl_surface" );

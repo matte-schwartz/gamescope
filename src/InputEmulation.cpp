@@ -2,6 +2,7 @@
 
 #include <libeis.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -61,10 +62,29 @@ namespace gamescope
         return m_nFd;
     }
 
+    void GamescopeInputServer::ReleaseClientKeys( eis_client *pClient )
+    {
+        auto it = m_ClientPressedKeys.find( pClient );
+        if ( it == m_ClientPressedKeys.end() )
+            return;
+
+        for ( uint32_t uKey : it->second )
+        {
+            auto countIt = m_KeyRefCounts.find( uKey );
+            if ( countIt == m_KeyRefCounts.end() || --countIt->second > 0 )
+                continue;
+
+            m_KeyRefCounts.erase( countIt );
+            wlserver_emit( [uKey, uTime = ++m_uSequence]
+            {
+                wlserver_key( uKey, false, uTime );
+            } );
+        }
+        m_ClientPressedKeys.erase( it );
+    }
+
     void GamescopeInputServer::OnPollIn()
     {
-        static uint32_t s_uSequence = 0;
-
         eis_dispatch( m_pEis );
 
         while ( eis_event *pEisEvent = eis_get_event( m_pEis ) )
@@ -92,6 +112,7 @@ namespace gamescope
                 case EIS_EVENT_CLIENT_DISCONNECT:
                 {
                     eis_client *pClient = eis_event_get_client( pEisEvent );
+                    ReleaseClientKeys( pClient );
                     eis_client_disconnect( pClient );
                 }
                 break;
@@ -132,17 +153,22 @@ namespace gamescope
                         eis_device_add( pVirtualInput );
                         eis_device_resume( pVirtualInput );
                         if ( !eis_client_is_sender( pClient ) )
-                            eis_device_start_emulating( pVirtualInput, ++s_uSequence );
+                            eis_device_start_emulating( pVirtualInput, ++m_uSequence );
 
                         // We have a ref on pVirtualInput, store that in pClient's userdata so we can remove device later.
                         eis_client_set_user_data( pClient, (void *) pVirtualInput );
                     }
                     else if ( !bWantsDevice && bHasDevice )
                     {
+                        ReleaseClientKeys( pClient );
                         eis_device *pDevice = (eis_device *) eis_client_get_user_data( pClient );
                         eis_device_remove( pDevice );
                         eis_device_unref( pDevice );
                         eis_client_set_user_data( pClient, nullptr );
+                    }
+                    else if ( bHasDevice && !eis_event_seat_has_capability( pEisEvent, EIS_DEVICE_CAP_KEYBOARD ) )
+                    {
+                        ReleaseClientKeys( pClient );
                     }
                 }
                 break;
@@ -152,6 +178,7 @@ namespace gamescope
                     eis_client *pClient = eis_event_get_client( pEisEvent );
                     eis_device *pDevice = eis_event_get_device( pEisEvent );
 
+                    ReleaseClientKeys( pClient );
                     // Remove the device from our tracking on the client.
                     eis_device_remove( pDevice );
                     eis_device_unref( pDevice );
@@ -170,7 +197,7 @@ namespace gamescope
                 {
                     GetBackend()->NotifyPhysicalInput( InputType::Mouse );
 
-                    wlserver_emit( [flDx = eis_event_pointer_get_dx( pEisEvent ), flDy = eis_event_pointer_get_dy( pEisEvent ), uTime = ++s_uSequence]
+                    wlserver_emit( [flDx = eis_event_pointer_get_dx( pEisEvent ), flDy = eis_event_pointer_get_dy( pEisEvent ), uTime = ++m_uSequence]
                     {
                         wlserver_mousemotion( flDx, flDy, uTime );
                     } );
@@ -181,7 +208,7 @@ namespace gamescope
                 {
                     GetBackend()->NotifyPhysicalInput( InputType::Mouse );
 
-                    wlserver_emit( [flX = eis_event_pointer_get_absolute_x( pEisEvent ), flY = eis_event_pointer_get_absolute_y( pEisEvent ), uTime = ++s_uSequence]
+                    wlserver_emit( [flX = eis_event_pointer_get_absolute_x( pEisEvent ), flY = eis_event_pointer_get_absolute_y( pEisEvent ), uTime = ++m_uSequence]
                     {
                         wlserver_mousewarp( flX, flY, uTime, true );
                     } );
@@ -190,7 +217,7 @@ namespace gamescope
 
                 case EIS_EVENT_BUTTON_BUTTON:
                 {
-                    wlserver_emit( [uButton = eis_event_button_get_button( pEisEvent ), bPress = eis_event_button_get_is_press( pEisEvent ), uTime = ++s_uSequence]
+                    wlserver_emit( [uButton = eis_event_button_get_button( pEisEvent ), bPress = eis_event_button_get_is_press( pEisEvent ), uTime = ++m_uSequence]
                     {
                         wlserver_mousebutton( uButton, bPress, uTime );
                     } );
@@ -199,7 +226,7 @@ namespace gamescope
 
                 case EIS_EVENT_SCROLL_DELTA:
                 {
-                    wlserver_emit( [flDx = eis_event_scroll_get_dx( pEisEvent ), flDy = eis_event_scroll_get_dy( pEisEvent ), uTime = ++s_uSequence]
+                    wlserver_emit( [flDx = eis_event_scroll_get_dx( pEisEvent ), flDy = eis_event_scroll_get_dy( pEisEvent ), uTime = ++m_uSequence]
                     {
                         wlserver_mousewheel( flDx, flDy, uTime );
                     } );
@@ -215,10 +242,36 @@ namespace gamescope
 
                 case EIS_EVENT_KEYBOARD_KEY:
                 {
-                    wlserver_emit( [uKey = eis_event_keyboard_get_key( pEisEvent ), bPress = eis_event_keyboard_get_key_is_press( pEisEvent ), uTime = ++s_uSequence]
+                    eis_client *pClient = eis_event_get_client( pEisEvent );
+                    uint32_t uKey = eis_event_keyboard_get_key( pEisEvent );
+                    bool bPress = eis_event_keyboard_get_key_is_press( pEisEvent );
+                    std::vector<uint32_t> &keys = m_ClientPressedKeys[ pClient ];
+                    bool bEmit = false;
+                    if ( bPress )
                     {
-                        wlserver_key( uKey, bPress, uTime );
-                    } );
+                        if ( !std::ranges::contains( keys, uKey ) )
+                        {
+                            keys.push_back( uKey );
+                            bEmit = ++m_KeyRefCounts[ uKey ] == 1;
+                        }
+                    }
+                    else if ( std::erase( keys, uKey ) > 0 )
+                    {
+                        auto countIt = m_KeyRefCounts.find( uKey );
+                        if ( countIt != m_KeyRefCounts.end() && --countIt->second == 0 )
+                        {
+                            m_KeyRefCounts.erase( countIt );
+                            bEmit = true;
+                        }
+                    }
+
+                    if ( bEmit )
+                    {
+                        wlserver_emit( [uKey, bPress, uTime = ++m_uSequence]
+                        {
+                            wlserver_key( uKey, bPress, uTime );
+                        } );
+                    }
                 }
                 break;
 
@@ -241,7 +294,7 @@ namespace gamescope
                     if ( flScrollX == 0.0 && flScrollY == 0.0 )
                         break;
 
-                    wlserver_emit( [flScrollX, flScrollY, uTime = ++s_uSequence] { wlserver_mousewheel( flScrollX, flScrollY, uTime ); } );
+                    wlserver_emit( [flScrollX, flScrollY, uTime = ++m_uSequence] { wlserver_mousewheel( flScrollX, flScrollY, uTime ); } );
                 }
                 break;
 
