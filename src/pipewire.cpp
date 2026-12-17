@@ -213,7 +213,7 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 	struct spa_chunk *chunk = spa_buffer->datas[0].chunk;
 	chunk->flags = needs_reneg ? SPA_CHUNK_FLAG_CORRUPTED : 0;
 
-	struct wlr_dmabuf_attributes dmabuf;
+	struct dmabuf_attributes dmabuf;
 	switch (buffer->type) {
 	case SPA_DATA_MemFd:
 		chunk->offset = 0;
@@ -521,7 +521,7 @@ static void stream_handle_add_buffer(void *user_data, struct pw_buffer *pw_buffe
 	buffer->texture->setStreamColorspace(colorspace);
 
 	if (is_dmabuf) {
-		const struct wlr_dmabuf_attributes dmabuf = buffer->texture->dmabuf();
+		const struct dmabuf_attributes dmabuf = buffer->texture->dmabuf();
 		if (dmabuf.n_planes != 1)
 		{
 			pwr_log.errorf("dmabuf.n_planes != 1");

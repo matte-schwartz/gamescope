@@ -158,7 +158,7 @@ namespace gamescope
 			return std::make_shared<BackendBlob>( data );
 		}
 
-		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
+		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( dmabuf_attributes *pDmaBuf ) override
 		{
             return m_pChild->ImportDmabufToBackend( pDmaBuf );
 		}

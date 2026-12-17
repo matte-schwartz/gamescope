@@ -1,8 +1,6 @@
 #include <stdint.h>
 
-#include "wlr_begin.hpp"
-#include <wlr/render/dmabuf.h>
-#include "wlr_end.hpp"
+#include "dmabuf.h"
 
 extern uint32_t currentOutputWidth;
 extern uint32_t currentOutputHeight;

@@ -13,6 +13,7 @@ gamescope_tests = executable(
 		'../src/edid.cpp',
 		'test_color_helpers.cpp',
 		'test_convar.cpp',
+		'test_dmabuf.cpp',
 		'test_edid.cpp',
 		'test_focus_placement.cpp',
 		'test_mangoapp_config.cpp',
@@ -56,6 +57,7 @@ gamescope_tests = executable(
 reaper_test_helper = executable('reaper_test_helper', 'reaper_test_helper.cpp')
 
 test('convar', gamescope_tests, args: ['[convar]'])
+test('dmabuf', gamescope_tests, args: ['[dmabuf]'])
 test('lilypad/command_thread', gamescope_tests, args: ['[command_thread]'])
 test('lilypad/data_device', gamescope_tests, args: ['[wayland_data_device]'])
 test('lilypad/delete_ptr', gamescope_tests, args: ['[delete_ptr]'])

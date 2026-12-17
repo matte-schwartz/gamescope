@@ -27,7 +27,7 @@ namespace lilypad
     class WlBuffer;
 }
 
-struct wlr_dmabuf_attributes;
+struct dmabuf_attributes;
 
 struct FrameInfo_t;
 
@@ -351,7 +351,7 @@ namespace gamescope
         //
         // shared_ptr owns the structure.
         // Rc manages acquire/release of buffer to/from client while imported.
-        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) = 0;
+        virtual PrivateRc<IBackendFb> ImportDmabufToBackend( dmabuf_attributes *pDmaBuf ) = 0;
 
         virtual bool UsesModifiers() const = 0;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const = 0;

@@ -51,11 +51,11 @@
 #include "refresh_rate.h"
 #include <sys/utsname.h>
 
-#include "wlr_begin.hpp"
+extern "C" {
 #include <libliftoff.h>
 #include "libdisplay-info/info.h"
 #include "libdisplay-info/edid.h"
-#include "wlr_end.hpp"
+}
 
 #include "gamescope-control-protocol.h"
 
@@ -103,6 +103,53 @@ namespace gamescope
 	class CDRMConnector;
 }
 
+struct DrmFormatEntry {
+	uint32_t format;
+	std::vector<uint64_t> modifiers;
+};
+
+struct DrmFormatSet {
+	std::vector<DrmFormatEntry> formats;
+
+	const DrmFormatEntry *Get( uint32_t format ) const
+	{
+		for ( const auto &entry : formats )
+		{
+			if ( entry.format == format )
+				return &entry;
+		}
+		return nullptr;
+	}
+
+	bool Has( uint32_t format, uint64_t modifier ) const
+	{
+		const DrmFormatEntry *entry = Get( format );
+		if ( !entry )
+			return false;
+		return std::find( entry->modifiers.begin(), entry->modifiers.end(), modifier ) != entry->modifiers.end();
+	}
+
+	void Add( uint32_t format, uint64_t modifier )
+	{
+		assert( format != DRM_FORMAT_INVALID );
+		for ( auto &entry : formats )
+		{
+			if ( entry.format == format )
+			{
+				if ( std::find( entry.modifiers.begin(), entry.modifiers.end(), modifier ) == entry.modifiers.end() )
+					entry.modifiers.push_back( modifier );
+				return;
+			}
+		}
+		formats.push_back( DrmFormatEntry{ format, { modifier } } );
+	}
+
+	void Clear()
+	{
+		formats.clear();
+	}
+};
+
 struct drm_t {
 	bool bUseLiftoff;
 
@@ -112,7 +159,7 @@ struct drm_t {
 
 	uint64_t cursor_width, cursor_height;
 	bool allow_modifiers;
-	struct wlr_drm_format_set formats;
+	DrmFormatSet formats;
 
 	std::vector< std::unique_ptr< gamescope::CDRMPlane > > planes;
 	std::vector< std::unique_ptr< gamescope::CDRMCRTC > > crtcs;
@@ -122,7 +169,7 @@ struct drm_t {
 	gamescope::CDRMCRTC *pCRTC;
 	gamescope::CDRMConnector *pConnector;
 
-	struct wlr_drm_format_set primary_formats;
+	DrmFormatSet primary_formats;
 
 	drmModeAtomicReq *req;
 	uint32_t flags;
@@ -810,12 +857,12 @@ static gamescope::CDRMCRTC *find_crtc_for_connector( struct drm_t *drm, gamescop
 	return nullptr;
 }
 
-static bool get_plane_formats( struct drm_t *drm, gamescope::CDRMPlane *pPlane, struct wlr_drm_format_set *pFormatSet )
+static bool get_plane_formats( struct drm_t *drm, gamescope::CDRMPlane *pPlane, DrmFormatSet *pFormatSet )
 {
 	for ( uint32_t i = 0; i < pPlane->GetModePlane()->count_formats; i++ )
 	{
 		const uint32_t uFormat = pPlane->GetModePlane()->formats[ i ];
-		wlr_drm_format_set_add( pFormatSet, uFormat, DRM_FORMAT_MOD_INVALID );
+		pFormatSet->Add( uFormat, DRM_FORMAT_MOD_INVALID );
 	}
 
 	if ( pPlane->GetProperties().IN_FORMATS )
@@ -840,7 +887,7 @@ static bool get_plane_formats( struct drm_t *drm, gamescope::CDRMPlane *pPlane, 
 			for ( uint32_t j = 0; j < 64; j++ )
 			{
 				if ( pMods[i].formats & ( uint64_t(1) << j ) )
-					wlr_drm_format_set_add( pFormatSet, pFormats[j + pMods[i].offset], pMods[i].modifier );
+					pFormatSet->Add( pFormats[j + pMods[i].offset], pMods[i].modifier );
 			}
 		}
 	}
@@ -848,12 +895,12 @@ static bool get_plane_formats( struct drm_t *drm, gamescope::CDRMPlane *pPlane, 
 	return true;
 }
 
-static uint32_t pick_plane_format( const struct wlr_drm_format_set *formats, uint32_t Xformat, uint32_t Aformat )
+static uint32_t pick_plane_format( const DrmFormatSet *formats, uint32_t Xformat, uint32_t Aformat )
 {
 	const VkFormatFeatureFlags neededFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
 	uint32_t result = DRM_FORMAT_INVALID;
-	for ( size_t i = 0; i < formats->len; i++ ) {
-		uint32_t fmt = formats->formats[i].format;
+	for ( const DrmFormatEntry &entry : formats->formats ) {
+		uint32_t fmt = entry.format;
 
 		// Skip formats that we cannot use with the Vulkan device
 		if ( !vulkan_format_supports_features( DRMFormatToVulkan(fmt, false), neededFeatures ) )
@@ -2059,8 +2106,8 @@ void finish_drm(struct drm_t *drm)
 
 	free(drm->device_name);
 
-	wlr_drm_format_set_finish( &drm->formats );
-	wlr_drm_format_set_finish( &drm->primary_formats );
+	drm->formats.Clear();
+	drm->primary_formats.Clear();
 	drm->m_FbIdsInRequest.clear();
 	{
 		std::unique_lock lock( drm->m_QueuedFbIdsMutex );
@@ -2101,12 +2148,12 @@ void finish_drm(struct drm_t *drm)
 	g_DRM.fd = -1;
 }
 
-gamescope::PrivateRc<gamescope::IBackendFb> drm_fbid_from_dmabuf( struct drm_t *drm, struct wlr_dmabuf_attributes *dma_buf )
+gamescope::PrivateRc<gamescope::IBackendFb> drm_fbid_from_dmabuf( struct drm_t *drm, struct dmabuf_attributes *dma_buf )
 {
 	gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb;
 	uint32_t fb_id = 0;
 
-	if ( !wlr_drm_format_set_has( &drm->formats, dma_buf->format, dma_buf->modifier ) )
+	if ( !drm->formats.Has( dma_buf->format, dma_buf->modifier ) )
 	{
 		drm_log.errorf( "Cannot import FB to DRM: format 0x%" PRIX32 " and modifier 0x%" PRIX64 " not supported for scan-out", dma_buf->format, dma_buf->modifier );
 		return nullptr;
@@ -5506,7 +5553,7 @@ namespace gamescope
 			return std::make_shared<BackendBlob>( data, uBlob, true );
 		}
 
-		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
+		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( dmabuf_attributes *pDmaBuf ) override
 		{
 			return drm_fbid_from_dmabuf( &g_DRM, pDmaBuf );
 		}
@@ -5517,11 +5564,11 @@ namespace gamescope
 		}
 		virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override
 		{
-			const wlr_drm_format *pFormat = wlr_drm_format_set_get( &g_DRM.formats, uDrmFormat );
+			const DrmFormatEntry *pFormat = g_DRM.formats.Get( uDrmFormat );
 			if ( !pFormat )
 				return std::span<const uint64_t>{};
 
-			return std::span<const uint64_t>{ pFormat->modifiers, pFormat->modifiers + pFormat->len };
+			return std::span<const uint64_t>{ pFormat->modifiers };
 		}
 
 		virtual IBackendConnector *GetCurrentConnector() override

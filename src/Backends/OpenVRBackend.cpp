@@ -242,18 +242,18 @@ namespace gamescope
     class COpenVRFb final : public CBaseBackendFb
     {
     public:
-        COpenVRFb( COpenVRBackend *pBackend, struct wlr_dmabuf_attributes *attributes );
+        COpenVRFb( COpenVRBackend *pBackend, struct dmabuf_attributes *attributes );
         ~COpenVRFb();
 
         IBackendFb *EnsureImported() override;
 
         vr::SharedTextureHandle_t GetSharedTextureHandle() const { return m_ulHandle; }
     private:
-        bool Import( struct wlr_dmabuf_attributes *attributes );
+        bool Import( struct dmabuf_attributes *attributes );
         void ClearAttributes();
 
         COpenVRBackend *m_pBackend = nullptr;
-        struct wlr_dmabuf_attributes m_attributes{};
+        struct dmabuf_attributes m_attributes{};
         bool m_bHasDmabufAttributes = false;
         vr::SharedTextureHandle_t m_ulHandle = 0;
     };
@@ -787,7 +787,7 @@ namespace gamescope
 			return std::make_shared<BackendBlob>( data );
 		}
 
-		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override
+		virtual PrivateRc<IBackendFb> ImportDmabufToBackend( dmabuf_attributes *pDmaBuf ) override
 		{
             return new COpenVRFb{ this, pDmaBuf };
 		}
@@ -2163,7 +2163,7 @@ namespace gamescope
 	// COpenVRFb
 	/////////////////////////
 
-    COpenVRFb::COpenVRFb( COpenVRBackend *pBackend, struct wlr_dmabuf_attributes *attributes )
+    COpenVRFb::COpenVRFb( COpenVRBackend *pBackend, struct dmabuf_attributes *attributes )
         : CBaseBackendFb{}
         , m_pBackend{ pBackend }
     {
@@ -2171,7 +2171,7 @@ namespace gamescope
         {
             // Defer importing until later.
             m_bHasDmabufAttributes = true;
-            wlr_dmabuf_attributes_copy( &m_attributes, attributes );
+            dmabuf_attributes_copy( &m_attributes, attributes );
         }
     }
 
@@ -2205,7 +2205,7 @@ namespace gamescope
         }
     }
 
-    bool COpenVRFb::Import( struct wlr_dmabuf_attributes *attributes )
+    bool COpenVRFb::Import( struct dmabuf_attributes *attributes )
     {
         if ( !m_pBackend->IsInitted() )
             return false;
@@ -2266,7 +2266,7 @@ namespace gamescope
     {
         if ( m_bHasDmabufAttributes )
         {
-            wlr_dmabuf_attributes_finish( &m_attributes );
+            dmabuf_attributes_finish( &m_attributes );
             m_bHasDmabufAttributes = false;
         }
     }

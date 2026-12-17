@@ -2079,7 +2079,7 @@ void CVulkanCmdBuffer::insertBarrier(bool flush)
 
 CVulkanDevice g_device;
 
-static bool allDMABUFsEqual( wlr_dmabuf_attributes *pDMA )
+static bool allDMABUFsEqual( dmabuf_attributes *pDMA )
 {
 	if ( pDMA->n_planes == 1 )
 		return true;
@@ -2157,7 +2157,7 @@ static VkImageViewType VulkanImageTypeToViewType(VkImageType type)
 	}
 }
 
-bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, wlr_dmabuf_attributes *pDMA /* = nullptr */,  uint32_t contentWidth /* = 0 */, uint32_t contentHeight /* =  0 */, CVulkanTexture *pExistingImageToReuseMemory, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
+bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, dmabuf_attributes *pDMA /* = nullptr */,  uint32_t contentWidth /* = 0 */, uint32_t contentHeight /* =  0 */, CVulkanTexture *pExistingImageToReuseMemory, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
 {
 	m_pBackendFb = std::move( pBackendFb );
 	m_drmFormat = drmFormat;
@@ -2579,7 +2579,7 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		// already have a DMA-BUF in that case).
 		assert( pDMA == nullptr );
 
-		struct wlr_dmabuf_attributes dmabuf = {
+		struct dmabuf_attributes dmabuf = {
 			.width = int(width),
 			.height = int(height),
 			.format = drmFormat,
@@ -2860,7 +2860,7 @@ CVulkanTexture::CVulkanTexture( void )
 
 CVulkanTexture::~CVulkanTexture( void )
 {
-	wlr_dmabuf_attributes_finish( &m_dmabuf );
+	dmabuf_attributes_finish( &m_dmabuf );
 
 	if ( m_pMappedData != nullptr && m_vkImageMemory )
 	{
@@ -3859,7 +3859,7 @@ bool vulkan_init( VkInstance instance, VkSurfaceKHR surface )
 	return true;
 }
 
-gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wlr_dmabuf_attributes *pDMA, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
+gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct dmabuf_attributes *pDMA, gamescope::PrivateRc<gamescope::IBackendFb> pBackendFb )
 {
 	gamescope::PrivateRc<CVulkanTexture> pTex = new CVulkanTexture();
 
@@ -5004,10 +5004,10 @@ static gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_shm_data(
 	return pTex;
 }
 
-bool vulkan_dmabuf_from_lilypad( const lilypad::DmabufAttributes &src, struct wlr_dmabuf_attributes &dst )
+bool vulkan_dmabuf_from_lilypad( const lilypad::DmabufAttributes &src, struct dmabuf_attributes &dst )
 {
 	dst = {};
-	if ( src.planeCount == 0 || src.planeCount > WLR_DMABUF_MAX_PLANES )
+	if ( src.planeCount == 0 || src.planeCount > k_nDmabufMaxPlanes )
 		return false;
 
 	dst.width = static_cast<int>( src.width );
@@ -5032,7 +5032,7 @@ gamescope::PrivateRc<CVulkanTexture> vulkan_create_texture_from_lilypad_buffer( 
 	const lilypad::TextureImport &tex = buf->TextureRef();
 	if ( tex.IsDmabuf() )
 	{
-		struct wlr_dmabuf_attributes dmabuf = {};
+		struct dmabuf_attributes dmabuf = {};
 		if ( !vulkan_dmabuf_from_lilypad( tex.Get<lilypad::DmabufAttributes>(), dmabuf ) )
 			return nullptr;
 		return vulkan_create_texture_from_dmabuf( &dmabuf, std::move( pBackendFb ) );
