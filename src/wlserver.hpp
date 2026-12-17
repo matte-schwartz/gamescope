@@ -38,6 +38,8 @@
 struct _XDisplay;
 struct xwayland_ctx_t;
 class CXWaylandServer;
+class CKeyboardGroup;
+class CLibinputSession;
 
 struct GamescopeAcquireTimelineState
 {
@@ -150,9 +152,6 @@ struct wlserver_t {
 	char wl_display_name[32];
 
 	struct {
-		struct wlr_backend *multi_backend;
-		struct wlr_backend *libinput_backend;
-
 		struct wlr_session *session;
 
 		struct wlr_device *device;
@@ -160,6 +159,9 @@ struct wlserver_t {
 	} wlr;
 
 	std::vector<std::unique_ptr<gamescope_xwayland_server_t>> xwayland_servers;
+#if HAVE_DRM
+	std::unique_ptr<CLibinputSession> libinput_session;
+#endif
 
 	std::unique_ptr<lilypad::Compositor> compositor;
 	std::unique_ptr<lilypad::Seat> seat;
@@ -252,11 +254,7 @@ struct wlserver_t {
 	std::atomic<bool> bWaylandServerRunning = { false };
 
     // Share one single keymap and state between all connected physical keyboards
-    struct wlr_keyboard_group *keyboard_group;
-    struct wl_listener keyboard_group_modifiers;
-    struct wl_listener keyboard_group_key;
-    struct wl_listener keyboard_group_enter;
-    struct wl_listener keyboard_group_leave;
+    std::unique_ptr<CKeyboardGroup> keyboard_group;
 
     // Sym each held key resolved to at press time, keyed by device and keycode.
     std::map<std::pair<lilypad::SeatKeyboard *, xkb_keycode_t>, xkb_keysym_t> mapPressedHotkeyKeys;
@@ -267,28 +265,6 @@ extern struct wlserver_t wlserver;
 std::vector<ResListEntry_t> wlserver_xdg_commit_queue();
 std::vector<ResListEntry_t> wlserver_non_toplevel_commit_queue();
 void wlserver_refresh_pointer_target();
-
-struct wlserver_pointer {
-	struct wlr_pointer *wlr;
-	
-	struct wl_listener motion;
-	struct wl_listener button;
-	struct wl_listener axis;
-	struct wl_listener frame;
-	struct wl_listener destroy;
-};
-
-struct wlserver_touch {
-	struct wlr_touch *wlr;
-	
-	struct wl_listener down;
-	struct wl_listener up;
-	struct wl_listener motion;
-	struct wl_listener frame;
-	struct wl_listener destroy;
-
-    gamescope::IBackendConnector* connector;
-};
 
 void xwayland_surface_commit(lilypad::WlSurface *surface);
 

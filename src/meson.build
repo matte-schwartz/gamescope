@@ -142,6 +142,7 @@ src = [
   'mode_list_file.cpp',
   'wlserver.cpp',
   'xwayland_server.cpp',
+  'keyboard_group.cpp',
   'vblankmanager.cpp',
   'rendervulkan.cpp',
   'log.cpp',
@@ -196,13 +197,13 @@ lilypad_dep = declare_dependency(
 )
 
 luajit_dep = dependency( 'luajit' )
-libinput_dep = dependency('libinput', required: true)
+libinput_dep = dependency('libinput', version: '>= 1.19.0', required: true)
 
 gamescope_cpp_args = []
 if drm_dep.found()
   src += 'Backends/DRMBackend.cpp'
   src += 'modegen.cpp'
-  required_wlroots_features += 'libinput_backend'
+  src += 'libinput_session.cpp'
   liftoff_dep = dependency(
     'libliftoff',
     version: ['>= 0.5.0', '< 0.6.0'],

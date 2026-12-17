@@ -11,12 +11,14 @@ gamescope_tests = executable(
 	unittest_src + [
 		'../src/color_helpers.cpp',
 		'../src/edid.cpp',
+		'../src/keyboard_group.cpp',
 		'../src/xwayland_server.cpp',
 		'test_color_helpers.cpp',
 		'test_convar.cpp',
 		'test_dmabuf.cpp',
 		'test_edid.cpp',
 		'test_focus_placement.cpp',
+		'test_keyboard_group.cpp',
 		'test_mangoapp_config.cpp',
 		'test_mangoapp_control.cpp',
 		'test_mode_list.cpp',
@@ -82,6 +84,7 @@ test('lilypad/xdg_shell', gamescope_tests, args: ['[wayland_xdg_shell]'])
 test('color_helpers', gamescope_tests, args: ['[color_helpers]'])
 test('edid', gamescope_tests, args: ['[edid]'])
 test('focus_placement', gamescope_tests, args: ['[focus_placement]'])
+test('keyboard_group', gamescope_tests, args: ['[keyboard_group]'])
 test('mangoapp_config', gamescope_tests, args: ['[mangoapp_config]'])
 test('mangoapp_control', gamescope_tests, args: ['[mangoapp_control]'])
 test('mode_list', gamescope_tests, args: ['[mode_list]'])
