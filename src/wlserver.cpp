@@ -126,9 +126,14 @@ static void wlserver_discard_pending_commits( lilypad::WlSurface *surface );
 wlserver_wl_surface_info *get_wl_surface_info( lilypad::WlSurface *surf );
 
 static void wlserver_update_cursor_constraint();
+static void wlserver_reapply_constraint();
+static void wlserver_reapply_overlay_constraint();
+static void wlserver_sync_overlay_constraint_transform();
+static void wlserver_clear_invalid_constraint();
 static void wlserver_constrain_cursor( lilypad::PointerConstraintV1 *pNewConstraint, bool bWarpToHint = true );
-static lilypad::PointerConstraintV1 *wlserver_kb_focus_constraint();
+static lilypad::PointerConstraintV1 *wlserver_active_constraint();
 static lilypad::WlSurface *wlserver_find_pointer_overlay( lilypad::WlSurface *pSurface, double *ox = nullptr, double *oy = nullptr );
+static bool wlserver_pointer_surface_visible( lilypad::WlSurface *pSurface );
 static void wlserver_note_press( lilypad::WlSurface *pSurface );
 static void wlserver_update_pointer_focus( lilypad::WlSurface *surface, double sx, double sy );
 lilypad::WlSurface *wlserver_surface_to_main_surface( lilypad::WlSurface *pSurface );
@@ -292,6 +297,7 @@ void xwayland_surface_commit( lilypad::WlSurface *surface ) {
 
 		if ( lilypad::WlrLayerSurfaceV1 *pLayerSurface = wlserver_xdg_surface_info->layer_surface )
 		{
+			wlserver_sync_overlay_constraint_transform();
 			wlserver_place_layer_surface( wlserver_xdg_surface_info );
 
 			uint32_t uInputFocusMode = 0;
@@ -366,11 +372,22 @@ void xwayland_surface_commit( lilypad::WlSurface *surface ) {
 		}, bIncludeBelow );
 	}
 
+	const bool bRefreshPointer = wlserver_find_pointer_overlay( surface ) ||
+		( surface == wlserver.mouse_focus_surface && ( bSubsurfacesChanged || !surface->HasBuffer() ) ) ||
+		( surface != wlserver.mouse_focus_surface && gamescope::WaylandServer::SurfaceInSubtree( surface, wlserver.mouse_focus_surface ) );
+
 	// The overlay or its popups/subsurfaces may have mapped, moved, or unmapped under a still cursor.
-	if ( wlserver_find_pointer_overlay( surface ) ||
-	     ( bSubsurfacesChanged && surface == wlserver.mouse_focus_surface ) ||
-	     ( surface != wlserver.mouse_focus_surface && gamescope::WaylandServer::SurfaceInSubtree( surface, wlserver.mouse_focus_surface ) ) )
+	if ( bRefreshPointer )
+	{
+		lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+		if ( pConstraint && wlserver_pointer_surface_visible( pConstraint->GetSurface() ) )
+		{
+			if ( !( wlserver_xdg_surface_info && wlserver_xdg_surface_info->layer_surface ) )
+				wlserver_sync_overlay_constraint_transform();
+			wlserver_reapply_constraint();
+		}
 		wlserver_refresh_pointer_target();
+	}
 
 	lilypad::Rc<lilypad::WlBuffer> buf = surface->GetCurrent().buffer;
 	if ( !buf )
@@ -381,6 +398,7 @@ void xwayland_surface_commit( lilypad::WlSurface *surface ) {
 			wl_info->pLastAcquirePoint.reset();
 			wl_info->pLastReleasePoint.reset();
 		}
+		wlserver_clear_invalid_constraint();
 		wlserver_discard_pending_commits( surface );
 		steamcompmgr_clear_child_surface_texture( surface );
 		return;
@@ -903,6 +921,7 @@ struct WlserverSurfaceObserver final : public lilypad::IWlSurfaceObserver
 	void OnUnmapped( lilypad::WlSurface &surf ) override
 	{
 		steamcompmgr_unmap_child_surfaces( &surf );
+		wlserver_clear_invalid_constraint();
 		if ( wlserver.seat && ( gamescope::WaylandServer::SurfaceInSubtree( wlserver.seat->GetPointerFocus(), &surf ) || !wlserver.pointer_overlays.empty() ) )
 			wlserver_refresh_pointer_target();
 	}
@@ -959,7 +978,8 @@ struct WlserverXdgSurfaceCallbacks final
 			wlserver.kb_focus_surface = nullptr;
 			wlserver_constrain_cursor( nullptr );
 		}
-		if ( pSurface && pSurface == wlserver.mouse_focus_surface )
+		const bool bFocusLost = pSurface && pSurface == wlserver.mouse_focus_surface;
+		if ( bFocusLost )
 		{
 			wlserver.mouse_focus_surface = nullptr;
 			if ( gamescope::WaylandServer::SurfaceInSubtree( wlserver.seat->GetPointerFocus(), pSurface ) )
@@ -967,7 +987,10 @@ struct WlserverXdgSurfaceCallbacks final
 		}
 		if ( pSurface && pSurface == wlserver.clicked_overlay )
 			wlserver.clicked_overlay = nullptr;
-		if ( pSurface && std::erase( wlserver.pointer_overlays, pSurface ) )
+		const bool bOverlayErased = pSurface && std::erase( wlserver.pointer_overlays, pSurface ) > 0;
+		if ( bFocusLost || bOverlayErased )
+			wlserver_clear_invalid_constraint();
+		if ( bOverlayErased )
 			wlserver_refresh_pointer_target();
 	}
 
@@ -1090,7 +1113,8 @@ static void handle_wl_surface_destroy( lilypad::WlSurface *surface )
 		wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
 	}
 
-	if ( surface == wlserver.mouse_focus_surface )
+	const bool bFocusLost = surface == wlserver.mouse_focus_surface;
+	if ( bFocusLost )
 		wlserver.mouse_focus_surface = nullptr;
 
 	wlserver_drag_anchor_forget( surface );
@@ -1099,7 +1123,10 @@ static void handle_wl_surface_destroy( lilypad::WlSurface *surface )
 		wlserver.kb_focus_surface = nullptr;
 
 	wlserver.current_dropdown_surfaces.erase( surface );
-	if ( std::erase( wlserver.pointer_overlays, surface ) || !wlserver.pointer_overlays.empty() )
+	const bool bOverlayErased = std::erase( wlserver.pointer_overlays, surface ) > 0;
+	if ( bFocusLost || bOverlayErased )
+		wlserver_clear_invalid_constraint();
+	if ( bOverlayErased || !wlserver.pointer_overlays.empty() )
 		wlserver_refresh_pointer_target();
 	if ( wlserver.clicked_overlay == surface )
 		wlserver.clicked_overlay = nullptr;
@@ -3071,6 +3098,7 @@ struct GamescopePointerConstraint final : public lilypad::IPointerConstraintV1Ob
 		// Re-warp if the updated region no longer contains the cursor.
 		if ( pConstraint == wlserver.GetCursorConstraint() )
 		{
+			wlserver_sync_overlay_constraint_transform();
 			wlserver.mouse_constraint_requires_warp = true;
 			wlserver_update_cursor_constraint();
 		}
@@ -3078,8 +3106,6 @@ struct GamescopePointerConstraint final : public lilypad::IPointerConstraintV1Ob
 
 	void OnDestroy( lilypad::PointerConstraintV1 &constraint ) override
 	{
-		constraint.RemoveObserver( this );
-
 		lilypad::PointerConstraintV1 *pCurrentConstraint = wlserver.GetCursorConstraint();
 		if ( pCurrentConstraint == pConstraint )
 		{
@@ -3101,7 +3127,7 @@ struct WlserverPointerConstraintsObserver final : public lilypad::IPointerConstr
 		pGamescopeConstraint->pConstraint = &constraint;
 		constraint.AddObserver( pGamescopeConstraint );
 
-		if ( &constraint == wlserver_kb_focus_constraint() )
+		if ( &constraint == wlserver_active_constraint() )
 			wlserver_constrain_cursor( &constraint );
 	}
 };
@@ -3453,7 +3479,7 @@ void wlserver_keyboardfocus( lilypad::WlSurface *surface, bool bConstrain )
 	wlserver.kb_focus_surface = surface;
 
 	if ( bConstrain )
-		wlserver_constrain_cursor( wlserver_kb_focus_constraint() );
+		wlserver_constrain_cursor( wlserver_active_constraint() );
 }
 
 // A layer overlay that gives up the keyboard may have no window to return it to.
@@ -3653,6 +3679,13 @@ void wlserver_oncursorevent()
 	}
 }
 
+static void wlserver_note_cursor_moved()
+{
+	wlserver_oncursorevent();
+	if ( hasCursorRepaint )
+		nudge_steamcompmgr();
+}
+
 bool wlserver_input_held()
 {
 	assert( wlserver_is_command_thread() );
@@ -3814,6 +3847,20 @@ static bool wlserver_is_pointer_overlay( lilypad::WlSurface *pSurface )
 	return std::find( wlserver.pointer_overlays.begin(), wlserver.pointer_overlays.end(), pSurface ) != wlserver.pointer_overlays.end();
 }
 
+static bool wlserver_overlay_above( lilypad::WlSurface *pUpper, lilypad::WlSurface *pLower )
+{
+	if ( !pUpper || pUpper == pLower )
+		return false;
+	for ( lilypad::WlSurface *pOverlay : wlserver.pointer_overlays )
+	{
+		if ( pOverlay == pUpper )
+			return true;
+		if ( pOverlay == pLower )
+			return false;
+	}
+	return false;
+}
+
 static std::pair<int32_t, int32_t> wlserver_layer_position( lilypad::WlSurface *pSurface )
 {
 	wlserver_wl_surface_info *pInfo = pSurface ? get_wl_surface_info( pSurface ) : nullptr;
@@ -3828,17 +3875,19 @@ struct SurfaceTransform_t
 	double flScaleY = 1.0;
 	double flOriginX = 0.0;
 	double flOriginY = 0.0;
+	double flChildX = 0.0;
+	double flChildY = 0.0;
 
 	void ToRoot( double sx, double sy, double *rx, double *ry ) const
 	{
-		*rx = sx * flScaleX + flOriginX;
-		*ry = sy * flScaleY + flOriginY;
+		*rx = ( sx + flChildX ) * flScaleX + flOriginX;
+		*ry = ( sy + flChildY ) * flScaleY + flOriginY;
 	}
 
 	void FromRoot( double rx, double ry, double *sx, double *sy ) const
 	{
-		*sx = ( rx - flOriginX ) / flScaleX;
-		*sy = ( ry - flOriginY ) / flScaleY;
+		*sx = ( rx - flOriginX ) / flScaleX - flChildX;
+		*sy = ( ry - flOriginY ) / flScaleY - flChildY;
 	}
 };
 
@@ -3856,8 +3905,10 @@ static bool wlserver_overlay_transform( lilypad::WlSurface *pOverlay, double flC
 	auto [nLayerX, nLayerY] = wlserver_layer_position( pOverlay );
 	out->flScaleX = double( flRatio ) * transform.flScaleX;
 	out->flScaleY = double( flRatio ) * transform.flScaleY;
-	out->flOriginX = ( ( nLayerX + flChildX ) * double( flRatio ) + flOffsetX + transform.flOffsetX ) * transform.flScaleX;
-	out->flOriginY = ( ( nLayerY + flChildY ) * double( flRatio ) + flOffsetY + transform.flOffsetY ) * transform.flScaleY;
+	out->flOriginX = ( nLayerX * double( flRatio ) + flOffsetX + transform.flOffsetX ) * transform.flScaleX;
+	out->flOriginY = ( nLayerY * double( flRatio ) + flOffsetY + transform.flOffsetY ) * transform.flScaleY;
+	out->flChildX = flChildX;
+	out->flChildY = flChildY;
 	return out->flScaleX > 0.0 && out->flScaleY > 0.0;
 }
 
@@ -3912,6 +3963,62 @@ static lilypad::WlSurface *wlserver_pointer_ancestor( lilypad::WlSurface *pSurfa
 static lilypad::WlSurface *wlserver_find_pointer_overlay( lilypad::WlSurface *pSurface, double *ox, double *oy )
 {
 	return wlserver_pointer_ancestor( pSurface, nullptr, ox, oy );
+}
+
+static bool wlserver_pointer_surface_visible( lilypad::WlSurface *pSurface )
+{
+	if ( !pSurface )
+		return false;
+
+	lilypad::WlSurface *cur = pSurface;
+	while ( cur )
+	{
+		lilypad::WlSurface *pOverride = wlserver_surface_to_override_surface( cur );
+		if ( !cur->IsAlive() || ( !cur->HasBuffer() && !( pOverride && pOverride->IsAlive() && pOverride->HasBuffer() ) ) )
+			return false;
+
+		if ( cur == wlserver.mouse_focus_surface || wlserver_is_pointer_overlay( cur ) )
+			return true;
+
+		if ( cur == pSurface )
+		{
+			auto *info = get_wl_surface_info( cur );
+			if ( info && info->childLayerSkipped )
+				return false;
+		}
+
+		if ( lilypad::WlSubsurface *pSub = lilypad::WlSubsurface::TryFromSurface( cur ) )
+		{
+			lilypad::WlSurface *pParent = pSub->GetParent();
+			if ( !pParent || !pSub->IsLinkedTo( pParent ) )
+				return false;
+			const bool bRootParent = pParent == wlserver.mouse_focus_surface || wlserver_is_pointer_overlay( pParent );
+			const auto &above = pParent->GetCurrentSubsurfacesAbove();
+			const bool bInAbove = std::find( above.begin(), above.end(), pSub ) != above.end();
+			if ( !bInAbove )
+			{
+				if ( bRootParent )
+					return false;
+				const auto &below = pParent->GetCurrentSubsurfacesBelow();
+				if ( std::find( below.begin(), below.end(), pSub ) == below.end() )
+					return false;
+			}
+			cur = pParent;
+		}
+		else if ( lilypad::XdgPopup *pPopup = lilypad::XdgPopup::TryFromSurface( cur ) )
+		{
+			lilypad::XdgSurface *pBase = pPopup->GetBase();
+			if ( !pBase || !pBase->IsMapped() || pPopup->IsDismissed() )
+				return false;
+			cur = pPopup->GetParentSurface();
+		}
+		else
+		{
+			return false;
+		}
+	}
+
+	return false;
 }
 
 static lilypad::WlSurface *wlserver_overlay_hit( double x, double y, double *sx, double *sy )
@@ -3983,9 +4090,19 @@ static lilypad::WlSurface *wlserver_pointer_target( double x, double y, double *
 	if ( lilypad::WlSurface *pOverlay = wlserver_pointer_overlay_at( x, y, sx, sy ) )
 		return pOverlay;
 
-	auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
-	x = std::clamp( x, 0.0, double( std::max( nWidth - 1, 0 ) ) );
-	y = std::clamp( y, 0.0, double( std::max( nHeight - 1, 0 ) ) );
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	const bool bConfinedChild = pConstraint &&
+		pConstraint->GetType() == lilypad::PointerConstraintType::Confined &&
+		!wlserver.confine.IsEmpty() &&
+		wlserver.mouse_focus_surface &&
+		pConstraint->GetSurface() != wlserver.mouse_focus_surface &&
+		wlserver_pointer_ancestor( pConstraint->GetSurface(), wlserver.mouse_focus_surface, nullptr, nullptr );
+	if ( !bConfinedChild )
+	{
+		auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
+		x = std::clamp( x, 0.0, double( std::max( nWidth - 1, 0 ) ) );
+		y = std::clamp( y, 0.0, double( std::max( nHeight - 1, 0 ) ) );
+	}
 	// Anchor after clamping since anchored positions can leave the bounds.
 	wlserver_drag_anchor_apply( x, y );
 
@@ -4003,10 +4120,17 @@ static lilypad::WlSurface *wlserver_pointer_target( double x, double y, double *
 	return wlserver_pointer_surface_at( wlserver.mouse_focus_surface, x, y, sx, sy );
 }
 
+static bool wlserver_constraint_transform( lilypad::PointerConstraintV1 *pConstraint, SurfaceTransform_t *out );
+
 void wlserver_refresh_pointer_target()
 {
-	if ( !wlserver.mouse_focus_surface || wlserver_input_held() )
+	wlserver_clear_invalid_constraint();
+	if ( !wlserver.seat || wlserver_input_held() )
 		return;
+	if ( !wlserver.mouse_focus_surface && wlserver.pointer_overlays.empty() && !wlserver.seat->GetPointerFocus() )
+		return;
+
+	wlserver_sync_overlay_constraint_transform();
 
 	double flCursorX = wlserver.mouse_surface_cursorx;
 	double flCursorY = wlserver.mouse_surface_cursory;
@@ -4014,16 +4138,48 @@ void wlserver_refresh_pointer_target()
 	// A locked pointer is drawn at its hint.
 	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
 	bool bLocked = pConstraint && pConstraint->GetType() == lilypad::PointerConstraintType::Locked;
-	if ( bLocked && pConstraint->GetCurrent().cursorHint.enabled && pConstraint->GetSurface() == wlserver.mouse_focus_surface )
+	double flHintX = 0.0, flHintY = 0.0;
+	if ( wlserver_get_constraint_cursor_pos( &flHintX, &flHintY ) )
 	{
-		flCursorX = pConstraint->GetCurrent().cursorHint.x;
-		flCursorY = pConstraint->GetCurrent().cursorHint.y;
+		flCursorX = flHintX;
+		flCursorY = flHintY;
 	}
 
 	double sx, sy;
 	lilypad::WlSurface *focus = wlserver_pointer_target( flCursorX, flCursorY, &sx, &sy );
+	if ( bLocked && pConstraint->GetSurface() == wlserver.seat->GetPointerFocus() )
+	{
+		// Keep a locked pointer active when its hint falls outside the surface or behind siblings.
+		lilypad::WlSurface *pLockedSurf = pConstraint->GetSurface();
+		lilypad::WlSurface *pLockedOverlay = wlserver_find_pointer_overlay( pLockedSurf );
+		lilypad::WlSurface *pFocusOverlay = focus ? wlserver_find_pointer_overlay( focus ) : nullptr;
+		SurfaceTransform_t xf;
+		if ( !wlserver_overlay_above( pFocusOverlay, pLockedOverlay ) &&
+		     wlserver_pointer_surface_visible( pLockedSurf ) &&
+		     wlserver_constraint_transform( pConstraint, &xf ) )
+			return;
+	}
+
 	if ( focus && focus == wlserver.seat->GetPointerFocus() )
 	{
+		// A child can regain visibility during a grab without another pointer enter.
+		if ( !pConstraint )
+		{
+			lilypad::PointerConstraintV1 *pActive = wlserver_active_constraint();
+			if ( pActive && wlserver_pointer_surface_visible( focus ) )
+			{
+				wlserver_constrain_cursor( pActive, false );
+				pConstraint = wlserver.GetCursorConstraint();
+				bLocked = pConstraint && pConstraint->GetType() == lilypad::PointerConstraintType::Locked;
+				if ( pConstraint && !bLocked )
+				{
+					SurfaceTransform_t xf;
+					if ( wlserver_constraint_transform( pConstraint, &xf ) )
+						xf.FromRoot( wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory, &sx, &sy );
+				}
+			}
+		}
+
 		// Skip locked pointers and mouse_focus_surface so refresh won't violate locks or undo wlserver_fake_mouse_pos().
 		if ( !bLocked && focus != wlserver.mouse_focus_surface &&
 		     ( wl_fixed_from_double( wlserver.seat->GetPointerX() ) != wl_fixed_from_double( sx ) ||
@@ -4038,6 +4194,7 @@ void wlserver_refresh_pointer_target()
 	if ( !focus )
 	{
 		wlserver.seat->PointerClearFocus();
+		wlserver_constrain_cursor( nullptr, false );
 		return;
 	}
 
@@ -4069,6 +4226,8 @@ void wlserver_refresh_overlay_pointer_target()
 {
 	assert( wlserver_is_command_thread() );
 
+	wlserver_reapply_overlay_constraint();
+
 	if ( !wlserver.pointer_overlays.empty() )
 		wlserver_refresh_pointer_target();
 }
@@ -4081,6 +4240,7 @@ void wlserver_set_pointer_overlays( std::vector<lilypad::WlSurface *> overlays )
 		return;
 
 	wlserver.pointer_overlays = std::move( overlays );
+	wlserver_clear_invalid_constraint();
 	wlserver_refresh_pointer_target();
 }
 
@@ -4093,16 +4253,33 @@ static void wlserver_update_pointer_focus( lilypad::WlSurface *surface, double s
 	wlserver_update_client_cursor_active();
 
 	// The old constraint's hint is in the previous surface's coordinates.
-	wlserver_constrain_cursor( wlserver_kb_focus_constraint(), false );
+	wlserver_constrain_cursor( wlserver_active_constraint(), false );
 }
 
 void wlserver_mousefocus( lilypad::WlSurface *surface, int x /* = 0 */, int y /* = 0 */ )
 {
 	assert( wlserver_is_command_thread() );
 
-	if ( wlserver.mouse_focus_surface == surface )
+	lilypad::PointerConstraintV1 *pActiveConstraint = wlserver.GetCursorConstraint();
+	const bool bOverlayConstraint = pActiveConstraint && wlserver_find_pointer_overlay( pActiveConstraint->GetSurface() );
+	const bool bFocusChanged = wlserver.mouse_focus_surface != surface;
+	if ( bOverlayConstraint )
 	{
-		wlserver_clampcursor();
+		if ( bFocusChanged )
+			wlserver.mouse_focus_surface = surface;
+		wlserver_oncursorevent();
+		if ( bFocusChanged )
+			wlserver_reapply_overlay_constraint();
+		return;
+	}
+
+	const bool bConfined = pActiveConstraint &&
+		pActiveConstraint->GetType() == lilypad::PointerConstraintType::Confined &&
+		!wlserver.confine.IsEmpty();
+	if ( !bFocusChanged )
+	{
+		if ( !bConfined )
+			wlserver_clampcursor();
 	}
 	else
 	{
@@ -4150,61 +4327,269 @@ void wlserver_mousehide()
 	}
 }
 
+static bool wlserver_constraint_transform( lilypad::PointerConstraintV1 *pConstraint, SurfaceTransform_t *out )
+{
+	if ( !pConstraint || !pConstraint->GetSurface() )
+		return false;
+
+	// Guard mouse_focus_surface because nullptr tells wlserver_pointer_ancestor to search overlays.
+	double ox = 0.0, oy = 0.0;
+	if ( wlserver.mouse_focus_surface &&
+	     wlserver_pointer_ancestor( pConstraint->GetSurface(), wlserver.mouse_focus_surface, &ox, &oy ) )
+	{
+		*out = { 1.0, 1.0, 0.0, 0.0, ox, oy };
+		return true;
+	}
+
+	double flChildX = 0.0, flChildY = 0.0;
+	lilypad::WlSurface *pOverlay = wlserver_find_pointer_overlay( pConstraint->GetSurface(), &flChildX, &flChildY );
+	return wlserver_overlay_transform( pOverlay, flChildX, flChildY, out );
+}
+
+static bool wlserver_to_root_inside( const SurfaceTransform_t &xf, const lilypad::Region &region,
+	double sx, double sy, double refRootX, double refRootY, double *outRootX, double *outRootY )
+{
+	auto contains = [&]( double rx, double ry )
+	{
+		double lx, ly;
+		xf.FromRoot( rx, ry, &lx, &ly );
+		return region.ContainsPoint( static_cast<int32_t>( floor( lx ) ), static_cast<int32_t>( floor( ly ) ) );
+	};
+
+	double rx, ry;
+	xf.ToRoot( sx, sy, &rx, &ry );
+	// Step toward the interior if fractional scaling pushes the round-tripped point outside the region.
+	for ( int i = 0; i < 8 && !contains( rx, ry ); i++ )
+	{
+		double stepX = std::nextafter( rx, refRootX );
+		double stepY = std::nextafter( ry, refRootY );
+		if ( contains( stepX, ry ) )
+		{
+			rx = stepX;
+			break;
+		}
+		if ( contains( rx, stepY ) )
+		{
+			ry = stepY;
+			break;
+		}
+		if ( stepX == rx && stepY == ry )
+			break;
+		rx = stepX;
+		ry = stepY;
+	}
+
+	if ( !contains( rx, ry ) )
+	{
+		if ( !contains( refRootX, refRootY ) )
+			return false;
+		rx = refRootX;
+		ry = refRootY;
+	}
+
+	*outRootX = rx;
+	*outRootY = ry;
+	return true;
+}
+
+bool wlserver_get_constraint_cursor_pos( double *x, double *y )
+{
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || pConstraint->GetType() != lilypad::PointerConstraintType::Locked ||
+	     !pConstraint->GetCurrent().cursorHint.enabled )
+		return false;
+
+	SurfaceTransform_t xf;
+	if ( !wlserver_constraint_transform( pConstraint, &xf ) )
+		return false;
+
+	xf.ToRoot( pConstraint->GetCurrent().cursorHint.x, pConstraint->GetCurrent().cursorHint.y, x, y );
+	return true;
+}
+
 static void wlserver_warp_to_constraint_hint()
 {
 	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || !pConstraint->GetCurrent().cursorHint.enabled )
+		return;
 
-	if ( pConstraint && pConstraint->GetCurrent().cursorHint.enabled )
+	SurfaceTransform_t xf;
+	if ( !wlserver_constraint_transform( pConstraint, &xf ) )
+		return;
+
+	double sx = pConstraint->GetCurrent().cursorHint.x;
+	double sy = pConstraint->GetCurrent().cursorHint.y;
+	double rootX, rootY;
+	xf.ToRoot( sx, sy, &rootX, &rootY );
+
+	if ( wlserver.mouse_surface_cursorx == rootX && wlserver.mouse_surface_cursory == rootY )
+		return;
+
+	wlserver.mouse_surface_cursorx = rootX;
+	wlserver.mouse_surface_cursory = rootY;
+	if ( wlserver.seat )
+		wlserver.seat->PointerWarp( sx, sy );
+
+	uint64_t ulNow = get_time_in_nanos();
+	static uint32_t s_unSyntheticMoveCount = 0;
+
+	// Add a heuristic for whether the cursor is continually moving, or if
+	// this is just a simple warp to the saame place.
+	bool bSynthetic = true;
+	if ( wlserver.ulLastMovedCursorTime + 200'000'000 >= ulNow )
 	{
-		double sx = pConstraint->GetCurrent().cursorHint.x;
-		double sy = pConstraint->GetCurrent().cursorHint.y;
-
-		if ( wlserver.mouse_surface_cursorx == sx && wlserver.mouse_surface_cursory == sy )
-			return;
-
-		wlserver.mouse_surface_cursorx = sx;
-		wlserver.mouse_surface_cursory = sy;
-		if ( wlserver.seat )
-			wlserver.seat->PointerWarp( sx, sy );
-
-		uint64_t ulNow = get_time_in_nanos();
-		static uint32_t s_unSyntheticMoveCount = 0;
-
-		// Add a heuristic for whether the cursor is continually moving, or if
-		// this is just a simple warp to the saame place.
-		bool bSynthetic = true;
-		if ( wlserver.ulLastMovedCursorTime + 200'000'000 >= ulNow )
+		if ( s_unSyntheticMoveCount++ >= 3 )
 		{
-			if ( s_unSyntheticMoveCount++ >= 3 )
+			bSynthetic = false;
+		}
+	}
+	else
+	{
+		s_unSyntheticMoveCount = 0;
+	}
+
+	wlserver.ulLastMovedCursorTime = ulNow;
+
+	if ( !bSynthetic )
+		wlserver.bCursorHidden = !wlserver.bCursorHasImage;
+
+	wlserver_note_cursor_moved();
+}
+
+static void wlserver_reapply_constraint()
+{
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint )
+		return;
+
+	if ( pConstraint->GetType() == lilypad::PointerConstraintType::Confined )
+		wlserver.mouse_constraint_requires_warp = true;
+	wlserver_update_cursor_constraint();
+}
+
+static SurfaceTransform_t s_LastOverlayConstraintTransform;
+
+static bool wlserver_overlay_transform_equal( const SurfaceTransform_t &a, const SurfaceTransform_t &b )
+{
+	return a.flScaleX == b.flScaleX && a.flScaleY == b.flScaleY &&
+	       a.flOriginX == b.flOriginX && a.flOriginY == b.flOriginY;
+}
+
+static void wlserver_reapply_overlay_constraint()
+{
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || !wlserver_find_pointer_overlay( pConstraint->GetSurface() ) )
+		return;
+
+	SurfaceTransform_t xf;
+	if ( wlserver_constraint_transform( pConstraint, &xf ) )
+	{
+		const SurfaceTransform_t previous = s_LastOverlayConstraintTransform;
+		s_LastOverlayConstraintTransform = xf;
+		if ( wlserver_overlay_transform_equal( xf, previous ) )
+			return;
+		if ( previous.flScaleX > 0.0 && previous.flScaleY > 0.0 )
+		{
+			// Reproject from the previous overlay transform instead of seat state,
+			// which stays stale when motion is suppressed for locks or held input.
+			const double sx = ( wlserver.mouse_surface_cursorx - previous.flOriginX ) / previous.flScaleX - xf.flChildX;
+			const double sy = ( wlserver.mouse_surface_cursory - previous.flOriginY ) / previous.flScaleY - xf.flChildY;
+			const double oldX = wlserver.mouse_surface_cursorx;
+			const double oldY = wlserver.mouse_surface_cursory;
+			if ( pConstraint->GetType() == lilypad::PointerConstraintType::Confined )
 			{
-				bSynthetic = false;
+				const lilypad::Region &region = pConstraint->GetEffectiveRegion();
+				const int32_t ix = static_cast<int32_t>( floor( sx ) );
+				const int32_t iy = static_cast<int32_t>( floor( sy ) );
+				for ( const lilypad::Box &box : region.GetRectangles() )
+				{
+					if ( ix < box.x1 || ix >= box.x2 || iy < box.y1 || iy >= box.y2 )
+						continue;
+					double refRootX, refRootY;
+					xf.ToRoot( ( double( box.x1 ) + double( box.x2 ) ) * 0.5, ( double( box.y1 ) + double( box.y2 ) ) * 0.5, &refRootX, &refRootY );
+					if ( wlserver_to_root_inside( xf, region, sx, sy, refRootX, refRootY,
+						&wlserver.mouse_surface_cursorx, &wlserver.mouse_surface_cursory ) )
+					{
+						if ( wlserver.mouse_surface_cursorx != oldX || wlserver.mouse_surface_cursory != oldY )
+							wlserver_note_cursor_moved();
+						wlserver.confine = region;
+						return;
+					}
+					break;
+				}
+				xf.ToRoot( sx, sy, &wlserver.mouse_surface_cursorx, &wlserver.mouse_surface_cursory );
+				if ( wlserver.mouse_surface_cursorx != oldX || wlserver.mouse_surface_cursory != oldY )
+					wlserver_note_cursor_moved();
+			}
+			else if ( pConstraint->GetType() == lilypad::PointerConstraintType::Locked )
+			{
+				if ( !pConstraint->GetCurrent().cursorHint.enabled )
+				{
+					xf.ToRoot( sx, sy,
+						&wlserver.mouse_surface_cursorx, &wlserver.mouse_surface_cursory );
+					if ( wlserver.mouse_surface_cursorx != oldX || wlserver.mouse_surface_cursory != oldY )
+						wlserver_note_cursor_moved();
+				}
+				return;
 			}
 		}
-		else
-		{
-			s_unSyntheticMoveCount = 0;
-		}
-
-		wlserver.ulLastMovedCursorTime = ulNow;
-
-		if ( !bSynthetic )
-			wlserver.bCursorHidden = !wlserver.bCursorHasImage;
 	}
+
+	wlserver_reapply_constraint();
+}
+
+static void wlserver_sync_overlay_constraint_transform()
+{
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint || !wlserver_find_pointer_overlay( pConstraint->GetSurface() ) )
+		return;
+	SurfaceTransform_t xf;
+	if ( !wlserver_constraint_transform( pConstraint, &xf ) )
+		return;
+	if ( !wlserver_overlay_transform_equal( xf, s_LastOverlayConstraintTransform ) )
+		wlserver_reapply_overlay_constraint();
+}
+
+static void wlserver_clear_invalid_constraint()
+{
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint )
+		return;
+	SurfaceTransform_t xf;
+	const bool bValidTransform = wlserver_constraint_transform( pConstraint, &xf );
+	if ( !bValidTransform || !wlserver_pointer_surface_visible( pConstraint->GetSurface() ) )
+		wlserver_constrain_cursor( nullptr, bValidTransform );
 }
 
 static void wlserver_update_cursor_constraint()
 {
 	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+	if ( !pConstraint )
+		return;
+
+	SurfaceTransform_t xf;
+	if ( !wlserver_constraint_transform( pConstraint, &xf ) )
+	{
+		wlserver.mouse_constraint_requires_warp = false;
+		wlserver.confine.Clear();
+		return;
+	}
+
+	if ( wlserver_find_pointer_overlay( pConstraint->GetSurface() ) )
+		s_LastOverlayConstraintTransform = xf;
+
 	const lilypad::Region &region = pConstraint->GetEffectiveRegion();
 
-	if ( wlserver.mouse_constraint_requires_warp && pConstraint->GetSurface() )
+	if ( wlserver.mouse_constraint_requires_warp )
 	{
 		wlserver.mouse_constraint_requires_warp = false;
 
 		wlserver_warp_to_constraint_hint();
 
-		if ( !region.ContainsPoint( static_cast<int32_t>( floor( wlserver.mouse_surface_cursorx ) ),
-		                            static_cast<int32_t>( floor( wlserver.mouse_surface_cursory ) ) ) )
+		double sx, sy;
+		xf.FromRoot( wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory, &sx, &sy );
+		if ( !region.ContainsPoint( static_cast<int32_t>( floor( sx ) ),
+		                            static_cast<int32_t>( floor( sy ) ) ) )
 		{
 			std::span<const lilypad::Box> boxes = region.GetRectangles();
 			if ( !boxes.empty() )
@@ -4215,10 +4600,10 @@ static void wlserver_update_cursor_constraint()
 				{
 					double maxX = std::nextafter( double( boxes[i].x2 ), double( boxes[i].x1 ) );
 					double maxY = std::nextafter( double( boxes[i].y2 ), double( boxes[i].y1 ) );
-					double cx = std::clamp<double>( wlserver.mouse_surface_cursorx, boxes[i].x1, maxX );
-					double cy = std::clamp<double>( wlserver.mouse_surface_cursory, boxes[i].y1, maxY );
-					double dx = cx - wlserver.mouse_surface_cursorx;
-					double dy = cy - wlserver.mouse_surface_cursory;
+					double cx = std::clamp<double>( sx, boxes[i].x1, maxX );
+					double cy = std::clamp<double>( sy, boxes[i].y1, maxY );
+					double dx = cx - sx;
+					double dy = cy - sy;
 					double flDistSqr = dx * dx + dy * dy;
 					if ( flDistSqr < flBestDistSqr )
 					{
@@ -4227,13 +4612,36 @@ static void wlserver_update_cursor_constraint()
 					}
 				}
 
-				double maxX = std::nextafter( double( boxes[nBestBox].x2 ), double( boxes[nBestBox].x1 ) );
-				double maxY = std::nextafter( double( boxes[nBestBox].y2 ), double( boxes[nBestBox].y1 ) );
-				wlserver.mouse_surface_cursorx = std::clamp<double>( wlserver.mouse_surface_cursorx, boxes[nBestBox].x1, maxX );
-				wlserver.mouse_surface_cursory = std::clamp<double>( wlserver.mouse_surface_cursory, boxes[nBestBox].y1, maxY );
+				const lilypad::Box &best = boxes[nBestBox];
+				double maxX = std::nextafter( double( best.x2 ), double( best.x1 ) );
+				double maxY = std::nextafter( double( best.y2 ), double( best.y1 ) );
+				sx = std::clamp<double>( sx, best.x1, maxX );
+				sy = std::clamp<double>( sy, best.y1, maxY );
 
-				if ( wlserver.seat )
-					wlserver.seat->PointerWarp( wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory );
+				double refRootX, refRootY;
+				xf.ToRoot( ( double( best.x1 ) + double( best.x2 ) ) * 0.5, ( double( best.y1 ) + double( best.y2 ) ) * 0.5, &refRootX, &refRootY );
+				const double oldX = wlserver.mouse_surface_cursorx;
+				const double oldY = wlserver.mouse_surface_cursory;
+				if ( wlserver_to_root_inside( xf, region, sx, sy, refRootX, refRootY,
+					&wlserver.mouse_surface_cursorx, &wlserver.mouse_surface_cursory ) )
+				{
+					if ( wlserver.mouse_surface_cursorx != oldX || wlserver.mouse_surface_cursory != oldY )
+						wlserver_note_cursor_moved();
+					if ( wlserver.seat )
+					{
+						xf.FromRoot( wlserver.mouse_surface_cursorx, wlserver.mouse_surface_cursory, &sx, &sy );
+						// Emit motion before warping seat state so duplicate suppression doesn't hide the clamp.
+						if ( pConstraint->GetType() == lilypad::PointerConstraintType::Confined )
+						{
+							wlserver.seat->PointerMotion( uint32_t( get_time_in_nanos() / 1'000'000 ), sx, sy );
+							wlserver.seat->PointerFrame();
+						}
+						else
+						{
+							wlserver.seat->PointerWarp( sx, sy );
+						}
+					}
+				}
 			}
 		}
 	}
@@ -4244,17 +4652,17 @@ static void wlserver_update_cursor_constraint()
 		wlserver.confine.Clear();
 }
 
-static lilypad::PointerConstraintV1 *wlserver_kb_focus_constraint()
+static lilypad::PointerConstraintV1 *wlserver_active_constraint()
 {
 	lilypad::WlSurface *pKbSurface = wlserver.kb_focus_surface;
-	lilypad::WlSurface *pMouseSurface = wlserver.seat->GetPointerFocus();
-	if ( !pMouseSurface )
-		pMouseSurface = wlserver.mouse_focus_surface;
-	if ( !pKbSurface )
+	lilypad::WlSurface *pMouseSurface = wlserver.seat ? wlserver.seat->GetPointerFocus() : nullptr;
+	if ( !pKbSurface || !pMouseSurface || pMouseSurface->GetClient() != pKbSurface->GetClient() )
 		return nullptr;
-	if ( pMouseSurface && pMouseSurface->GetClient() != pKbSurface->GetClient() )
-		return nullptr;
-	return wlserver.constraints ? wlserver.constraints->ConstraintForSurface( pKbSurface, wlserver.seat.get() ) : nullptr;
+	lilypad::PointerConstraintV1 *pConstraint = wlserver.constraints
+		? wlserver.constraints->ConstraintForSurface( pMouseSurface, wlserver.seat.get() )
+		: nullptr;
+	SurfaceTransform_t xf;
+	return wlserver_constraint_transform( pConstraint, &xf ) ? pConstraint : nullptr;
 }
 
 static void wlserver_constrain_cursor( lilypad::PointerConstraintV1 *pNewConstraint, bool bWarpToHint )
@@ -4285,8 +4693,11 @@ static void wlserver_constrain_cursor( lilypad::PointerConstraintV1 *pNewConstra
 	pNewConstraint->SendActivated();
 }
 
-static bool wlserver_apply_constraint( double *dx, double *dy )
+static bool wlserver_apply_constraint( double targetX, double targetY, double *outX, double *outY, bool *outConfined )
 {
+	*outConfined = false;
+	double rx0 = wlserver.mouse_surface_cursorx;
+	double ry0 = wlserver.mouse_surface_cursory;
 	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
 
 	if ( pConstraint )
@@ -4294,73 +4705,48 @@ static bool wlserver_apply_constraint( double *dx, double *dy )
 		if ( pConstraint->GetType() == lilypad::PointerConstraintType::Locked )
 			return false;
 
-		if ( wlserver.confine.IsEmpty() )
-			return true;
+		if ( !wlserver.confine.IsEmpty() )
+		{
+			SurfaceTransform_t xf;
+			if ( wlserver_constraint_transform( pConstraint, &xf ) )
+			{
+				double sx1, sy1, sx2, sy2;
+				xf.FromRoot( rx0, ry0, &sx1, &sy1 );
+				xf.FromRoot( targetX, targetY, &sx2, &sy2 );
 
-		double sx = wlserver.mouse_surface_cursorx;
-		double sy = wlserver.mouse_surface_cursory;
+				double sx_confined, sy_confined;
+				if ( !wlserver.confine.Confine( sx1, sy1, sx2, sy2, sx_confined, sy_confined ) )
+					return false;
 
-		double sx_confined, sy_confined;
-		if ( !wlserver.confine.Confine( sx, sy, sx + *dx, sy + *dy, sx_confined, sy_confined ) )
-			return false;
+				// Write the confined coordinate directly to avoid delta round-trip error under -ffast-math.
+				double rx_confined, ry_confined;
+				if ( !wlserver_to_root_inside( xf, wlserver.confine, sx_confined, sy_confined, rx0, ry0, &rx_confined, &ry_confined ) )
+					return false;
 
-		*dx = sx_confined - sx;
-		*dy = sy_confined - sy;
+				if ( rx_confined == rx0 && ry_confined == ry0 )
+					return false;
 
-		if ( *dx == 0.0 && *dy == 0.0 )
-			return false;
+				*outX = rx_confined;
+				*outY = ry_confined;
+				*outConfined = true;
+				return true;
+			}
+		}
 	}
 
+	*outX = targetX;
+	*outY = targetY;
 	return true;
 }
 
-void wlserver_mousemotion( double dx, double dy, uint32_t time )
+static void wlserver_finish_pointer_move( double newX, double newY, uint32_t time, bool bConfined, bool bSynthetic )
 {
-	assert( wlserver_is_command_thread() );
+	wlserver.mouse_surface_cursorx = newX;
+	wlserver.mouse_surface_cursory = newY;
 
-	dx *= g_mouseSensitivity;
-	dy *= g_mouseSensitivity;
-
-	wlserver_perform_rel_pointer_motion( dx, dy );
-
-	if ( !wlserver_apply_constraint( &dx, &dy ) )
-	{
-		wlserver.seat->PointerFrame();
-		return;
-	}
-
-	wlserver.ulLastMovedCursorTime = get_time_in_nanos();
-	wlserver.bCursorHidden = !wlserver.bCursorHasImage;
-
-	wlserver.mouse_surface_cursorx += dx;
-	wlserver.mouse_surface_cursory += dy;
-
-	wlserver_clampcursor();
-
-	wlserver_oncursorevent();
-
-	double sx = wlserver.mouse_surface_cursorx;
-	double sy = wlserver.mouse_surface_cursory;
-
-	lilypad::PointerConstraintV1 *pOldConstraint = wlserver.GetCursorConstraint();
-	lilypad::WlSurface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
-	wlserver_update_pointer_focus( focus, sx, sy );
-
-	// A lock activated by entering the surface sends no motion.
-	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
-	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->GetType() != lilypad::PointerConstraintType::Locked )
-		wlserver.seat->PointerMotion( time, sx, sy );
-	wlserver.seat->PointerFrame();
-}
-
-void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
-{
-	assert( wlserver_is_command_thread() );
-
-	wlserver.mouse_surface_cursorx = x;
-	wlserver.mouse_surface_cursory = y;
-
-	wlserver_clampcursor();
+	// Skip root bounds clamping when confinement already restricted an overhanging child.
+	if ( !bConfined )
+		wlserver_clampcursor();
 
 	wlserver.ulLastMovedCursorTime = get_time_in_nanos();
 	if ( !bSynthetic )
@@ -4373,13 +4759,59 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
 
 	lilypad::PointerConstraintV1 *pOldConstraint = wlserver.GetCursorConstraint();
 	lilypad::WlSurface *focus = wlserver_pointer_target( sx, sy, &sx, &sy );
+	if ( !focus )
+	{
+		wlserver.seat->PointerClearFocus();
+		wlserver_constrain_cursor( nullptr, false );
+		return;
+	}
+
 	wlserver_update_pointer_focus( focus, sx, sy );
 
-	// A lock activated by entering the surface sends no motion.
+	// A newly activated lock or clamped confinement already placed the pointer.
 	lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
-	if ( !pConstraint || pConstraint == pOldConstraint || pConstraint->GetType() != lilypad::PointerConstraintType::Locked )
+	if ( !pConstraint || pConstraint == pOldConstraint )
 		wlserver.seat->PointerMotion( time, sx, sy );
 	wlserver.seat->PointerFrame();
+}
+
+void wlserver_mousemotion( double dx, double dy, uint32_t time )
+{
+	assert( wlserver_is_command_thread() );
+
+	wlserver_sync_overlay_constraint_transform();
+
+	dx *= g_mouseSensitivity;
+	dy *= g_mouseSensitivity;
+
+	wlserver_perform_rel_pointer_motion( dx, dy );
+
+	double newX, newY;
+	bool bConfined = false;
+	if ( !wlserver_apply_constraint( wlserver.mouse_surface_cursorx + dx, wlserver.mouse_surface_cursory + dy, &newX, &newY, &bConfined ) )
+	{
+		wlserver.seat->PointerFrame();
+		return;
+	}
+
+	wlserver_finish_pointer_move( newX, newY, time, bConfined, false );
+}
+
+void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
+{
+	assert( wlserver_is_command_thread() );
+
+	wlserver_sync_overlay_constraint_transform();
+
+	double newX, newY;
+	bool bConfined = false;
+	if ( !wlserver_apply_constraint( x, y, &newX, &newY, &bConfined ) )
+	{
+		wlserver.seat->PointerFrame();
+		return;
+	}
+
+	wlserver_finish_pointer_move( newX, newY, time, bConfined, bSynthetic );
 }
 
 void wlserver_fake_mouse_pos( double x, double y )
@@ -4514,6 +4946,10 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 
 	if ( wlserver.mouse_focus_surface != NULL )
 	{
+		gamescope::TouchClickMode eMode = GetBackend()->GetTouchClickMode();
+		if ( eMode == gamescope::TouchClickModes::Disabled )
+			return;
+
 		double tx = x;
 		double ty = y;
 
@@ -4530,16 +4966,18 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 		tx *= transform.flScaleX;
 		ty *= transform.flScaleY;
 
-		CursorExtents_t extents = wlserver_get_cursor_extents();
-		const double lx = clamp( tx, extents.flMinX, std::max( extents.flMaxX - 0.1, extents.flMinX ) );
-		const double ly = clamp( ty, extents.flMinY, std::max( extents.flMaxY - 0.1, extents.flMinY ) );
-
-		double trackpad_dx, trackpad_dy;
-
-		trackpad_dx = lx - wlserver.mouse_surface_cursorx;
-		trackpad_dy = ly - wlserver.mouse_surface_cursory;
-
-		gamescope::TouchClickMode eMode = GetBackend()->GetTouchClickMode();
+		auto clampToExtents = [&]( double &lx, double &ly )
+		{
+			lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
+			SurfaceTransform_t constraintXf;
+			const bool bConfined = pConstraint &&
+				pConstraint->GetType() == lilypad::PointerConstraintType::Confined &&
+				!wlserver.confine.IsEmpty() &&
+				wlserver_constraint_transform( pConstraint, &constraintXf );
+			CursorExtents_t extents = wlserver_get_cursor_extents();
+			lx = bConfined ? tx : clamp( tx, extents.flMinX, std::max( extents.flMaxX - 0.1, extents.flMinX ) );
+			ly = bConfined ? ty : clamp( ty, extents.flMinY, std::max( extents.flMaxY - 0.1, extents.flMinY ) );
+		};
 
 		if ( eMode == gamescope::TouchClickModes::Passthrough )
 		{
@@ -4561,9 +4999,14 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 				}
 				else
 				{
-					auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
-					sx = clamp( tx, 0.0, std::max( nWidth - 0.1, 0.0 ) );
-					sy = clamp( ty, 0.0, std::max( nHeight - 0.1, 0.0 ) );
+					sx = tx;
+					sy = ty;
+					if ( pTouchSurface == wlserver.mouse_focus_surface )
+					{
+						auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
+						sx = clamp( sx, 0.0, std::max( nWidth - 0.1, 0.0 ) );
+						sy = clamp( sy, 0.0, std::max( nHeight - 0.1, 0.0 ) );
+					}
 					wlserver_drag_anchor_apply( sx, sy );
 					double ox, oy;
 					if ( wlserver_pointer_ancestor( pTouchSurface, wlserver.mouse_focus_surface, &ox, &oy ) )
@@ -4579,20 +5022,25 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 
 			// OpenVR laser hover sends touchmotion without an active touch.
 			if ( bAlwaysWarpCursor )
+			{
+				double lx, ly;
+				clampToExtents( lx, ly );
 				wlserver_mousewarp( lx, ly, time, false );
-		}
-		else if ( eMode == gamescope::TouchClickModes::Disabled )
-		{
-			return;
+			}
 		}
 		else if ( eMode == gamescope::TouchClickModes::Trackpad )
 		{
-			wlserver_mousemotion( trackpad_dx, trackpad_dy, time );
+			wlserver_sync_overlay_constraint_transform();
+			double lx, ly;
+			clampToExtents( lx, ly );
+			wlserver_mousemotion( lx - wlserver.mouse_surface_cursorx, ly - wlserver.mouse_surface_cursory, time );
 		}
 		else
 		{
 			g_bPendingTouchMovement = true;
 
+			double lx, ly;
+			clampToExtents( lx, ly );
 			wlserver_mousewarp( lx, ly, time, false );
 		}
 	}

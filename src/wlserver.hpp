@@ -326,6 +326,7 @@ struct FocusedWindowTransform_t
 void wlserver_set_focused_window_transform( const FocusedWindowTransform_t &transform );
 FocusedWindowTransform_t wlserver_get_focused_window_transform();
 void wlserver_refresh_overlay_pointer_target();
+bool wlserver_get_constraint_cursor_pos( double *x, double *y );
 void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flRatio, float &flOffsetX, float &flOffsetY );
 
 struct ClientCursorImage_t

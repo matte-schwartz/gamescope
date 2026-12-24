@@ -2077,12 +2077,12 @@ void MouseCursor::UpdatePosition()
 {
 	wlserver_emit_and_wait( [&]
 	{
-		lilypad::PointerConstraintV1 *pConstraint = wlserver.GetCursorConstraint();
-		m_bConstrained = !!pConstraint;
-		if ( pConstraint && pConstraint->GetCurrent().cursorHint.enabled )
+		m_bConstrained = !!wlserver.GetCursorConstraint();
+		double x = 0.0, y = 0.0;
+		if ( wlserver_get_constraint_cursor_pos( &x, &y ) )
 		{
-			m_x = pConstraint->GetCurrent().cursorHint.x;
-			m_y = pConstraint->GetCurrent().cursorHint.y;
+			m_x = x;
+			m_y = y;
 		}
 		else
 		{
