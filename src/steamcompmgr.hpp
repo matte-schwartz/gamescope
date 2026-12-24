@@ -121,12 +121,6 @@ extern std::vector< lilypad::WlSurface * > wayland_surfaces_deleted;
 
 extern bool hasFocusWindow;
 
-// These are used for touch scaling, so it's really the window that's focused for touch
-extern float focusedWindowScaleX;
-extern float focusedWindowScaleY;
-extern float focusedWindowOffsetX;
-extern float focusedWindowOffsetY;
-
 extern GamescopeUpscaleFilter g_eActiveUpscaler;
 extern GamescopeUpscaleFilter g_eWantedUpscaler;
 extern int g_nActiveUpscaleSharpness;

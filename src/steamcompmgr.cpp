@@ -1011,6 +1011,7 @@ struct BaseLayerInfo_t
 	// pre-emptively upscaled texture is output sized and needs no transform.
 	float windowScale[2] = { 1.0f, 1.0f };
 	float windowOffset[2] = {};
+	float focusedWindowBufferScale = 1.0f;
 	float opacity;
 	GamescopeUpscaleFilter filter;
 	// The requested upscale settings, to pick the commit's upscaled texture
@@ -1123,11 +1124,6 @@ unsigned int 	gamesRunningCount;
 float			overscanScaleRatio = 1.0;
 float			zoomScaleRatio = 1.0;
 float			globalScaleRatio = 1.0f;
-
-float			focusedWindowScaleX = 1.0f;
-float			focusedWindowScaleY = 1.0f;
-float			focusedWindowOffsetX = 0.0f;
-float			focusedWindowOffsetY = 0.0f;
 
 uint32_t		inputCounter;
 uint32_t		lastPublishedInputCounter;
@@ -2607,6 +2603,7 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
 		}
 		frameInfo->focusedWindowScale = { layer->scale.x, layer->scale.y };
 		frameInfo->focusedWindowOffset = { layer->offset.x, layer->offset.y };
+		frameInfo->focusedWindowBufferScale = base.focusedWindowBufferScale;
 	}
 	else
 	{
@@ -2616,6 +2613,7 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
 		layer->offset = { 0.0f, 0.0f };
 		frameInfo->focusedWindowScale = { base.windowScale[0], base.windowScale[1] };
 		frameInfo->focusedWindowOffset = { base.windowOffset[0], base.windowOffset[1] };
+		frameInfo->focusedWindowBufferScale = base.focusedWindowBufferScale;
 	}
 
 	layer->hdr_metadata_blob = nullptr;
@@ -2964,6 +2962,9 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 
 	frameInfo->focusedWindowScale = transform.focusedScale;
 	frameInfo->focusedWindowOffset = transform.focusedOffset;
+	frameInfo->focusedWindowBufferScale = ( w->type == steamcompmgr_win_type_t::XDG && !win_is_layer_overlay( w ) )
+		? float( std::max( lastCommit->bufferScale, 1 ) )
+		: 1.0f;
 
 	layer->blackBorder = flags & PaintWindowFlag::DrawBorders;
 
@@ -3139,6 +3140,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		basePlane.windowScale[1] = frameInfo->focusedWindowScale.y;
 		basePlane.windowOffset[0] = frameInfo->focusedWindowOffset.x;
 		basePlane.windowOffset[1] = frameInfo->focusedWindowOffset.y;
+		basePlane.focusedWindowBufferScale = frameInfo->focusedWindowBufferScale;
 		basePlane.opacity = layer->opacity;
 		basePlane.filter = layer->filter;
 		basePlane.eUpscaleFilter = frameInfo->eUpscaleFilter;
@@ -3181,17 +3183,21 @@ static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
 	if ( !frameInfo->layers.count() )
 		return;
 
-	focusedWindowScaleX = frameInfo->focusedWindowScale.x;
-	focusedWindowScaleY = frameInfo->focusedWindowScale.y;
-	focusedWindowOffsetX = frameInfo->focusedWindowOffset.x;
-	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
+	const float flBufScale = frameInfo->focusedWindowBufferScale > 0.0f ? frameInfo->focusedWindowBufferScale : 1.0f;
+	FocusedWindowTransform_t transform;
+	transform.flScaleX = frameInfo->focusedWindowScale.x / flBufScale;
+	transform.flScaleY = frameInfo->focusedWindowScale.y / flBufScale;
+	transform.flOffsetX = frameInfo->focusedWindowOffset.x;
+	transform.flOffsetY = frameInfo->focusedWindowOffset.y;
+	wlserver_set_focused_window_transform( transform );
 }
 
 // Layer overlays are hit-tested with the transform the last frame latched.
 static void refresh_overlay_pointer_target()
 {
 	static std::tuple<float, float, float, float, std::pair<int, int>> s_LastHitTestSpace;
-	auto hitTestSpace = std::make_tuple( focusedWindowScaleX, focusedWindowScaleY, focusedWindowOffsetX, focusedWindowOffsetY, wlserver_get_layer_space() );
+	FocusedWindowTransform_t transform = wlserver_get_focused_window_transform();
+	auto hitTestSpace = std::make_tuple( transform.flScaleX, transform.flScaleY, transform.flOffsetX, transform.flOffsetY, wlserver_get_layer_space() );
 	if ( hitTestSpace == s_LastHitTestSpace )
 		return;
 	s_LastHitTestSpace = hitTestSpace;

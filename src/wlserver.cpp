@@ -3625,6 +3625,21 @@ std::pair<int, int> wlserver_get_surface_extent( lilypad::WlSurface *pSurface )
 	return std::make_pair( pSurface->GetWidth(), pSurface->GetHeight() );
 }
 
+static std::mutex s_FocusedWindowTransformMutex;
+static FocusedWindowTransform_t s_FocusedWindowTransform;
+
+void wlserver_set_focused_window_transform( const FocusedWindowTransform_t &transform )
+{
+	std::lock_guard<std::mutex> lock( s_FocusedWindowTransformMutex );
+	s_FocusedWindowTransform = transform;
+}
+
+FocusedWindowTransform_t wlserver_get_focused_window_transform()
+{
+	std::lock_guard<std::mutex> lock( s_FocusedWindowTransformMutex );
+	return s_FocusedWindowTransform;
+}
+
 bool ShouldDrawCursor();
 void wlserver_oncursorevent()
 {
@@ -3753,12 +3768,13 @@ static CursorExtents_t wlserver_get_cursor_extents()
 			lilypad::WlrLayerSurfaceV1 *pLayer = lilypad::WlrLayerSurfaceV1::TryFromSurface( pOverlay );
 			return pLayer && !pLayer->GetPopups().empty();
 		} );
-	if ( bOverlayInput && focusedWindowScaleX != 0.0f && focusedWindowScaleY != 0.0f )
+	FocusedWindowTransform_t transform = wlserver_get_focused_window_transform();
+	if ( bOverlayInput && transform.flScaleX != 0.0f && transform.flScaleY != 0.0f )
 	{
-		extents.flMinX = std::min( extents.flMinX, double( focusedWindowOffsetX ) * focusedWindowScaleX );
-		extents.flMinY = std::min( extents.flMinY, double( focusedWindowOffsetY ) * focusedWindowScaleY );
-		extents.flMaxX = std::max( extents.flMaxX, ( g_nOutputWidth + double( focusedWindowOffsetX ) ) * focusedWindowScaleX );
-		extents.flMaxY = std::max( extents.flMaxY, ( g_nOutputHeight + double( focusedWindowOffsetY ) ) * focusedWindowScaleY );
+		extents.flMinX = std::min( extents.flMinX, double( transform.flOffsetX ) * transform.flScaleX );
+		extents.flMinY = std::min( extents.flMinY, double( transform.flOffsetY ) * transform.flScaleY );
+		extents.flMaxX = std::max( extents.flMaxX, ( g_nOutputWidth + double( transform.flOffsetX ) ) * transform.flScaleX );
+		extents.flMaxY = std::max( extents.flMaxY, ( g_nOutputHeight + double( transform.flOffsetY ) ) * transform.flScaleY );
 	}
 
 	return extents;
@@ -3806,13 +3822,52 @@ static std::pair<int32_t, int32_t> wlserver_layer_position( lilypad::WlSurface *
 	return { pInfo->xdg_surface->nLayerX.load(), pInfo->xdg_surface->nLayerY.load() };
 }
 
-static void wlserver_focus_to_overlay( lilypad::WlSurface *pOverlay, double x, double y, double *ox, double *oy )
+struct SurfaceTransform_t
 {
-	auto [nLayerX, nLayerY] = wlserver_layer_position( pOverlay );
+	double flScaleX = 1.0;
+	double flScaleY = 1.0;
+	double flOriginX = 0.0;
+	double flOriginY = 0.0;
+
+	void ToRoot( double sx, double sy, double *rx, double *ry ) const
+	{
+		*rx = sx * flScaleX + flOriginX;
+		*ry = sy * flScaleY + flOriginY;
+	}
+
+	void FromRoot( double rx, double ry, double *sx, double *sy ) const
+	{
+		*sx = ( rx - flOriginX ) / flScaleX;
+		*sy = ( ry - flOriginY ) / flScaleY;
+	}
+};
+
+static bool wlserver_overlay_transform( lilypad::WlSurface *pOverlay, double flChildX, double flChildY, SurfaceTransform_t *out )
+{
+	if ( !pOverlay )
+		return false;
+	FocusedWindowTransform_t transform = wlserver_get_focused_window_transform();
+	if ( transform.flScaleX <= 0.0f || transform.flScaleY <= 0.0f )
+		return false;
 	float flRatio, flOffsetX, flOffsetY;
 	wlserver_layer_overlay_fit( g_nOutputWidth, g_nOutputHeight, flRatio, flOffsetX, flOffsetY );
-	*ox = ( x / focusedWindowScaleX - focusedWindowOffsetX - flOffsetX ) / flRatio - nLayerX;
-	*oy = ( y / focusedWindowScaleY - focusedWindowOffsetY - flOffsetY ) / flRatio - nLayerY;
+	if ( flRatio <= 0.0f )
+		return false;
+	auto [nLayerX, nLayerY] = wlserver_layer_position( pOverlay );
+	out->flScaleX = double( flRatio ) * transform.flScaleX;
+	out->flScaleY = double( flRatio ) * transform.flScaleY;
+	out->flOriginX = ( ( nLayerX + flChildX ) * double( flRatio ) + flOffsetX + transform.flOffsetX ) * transform.flScaleX;
+	out->flOriginY = ( ( nLayerY + flChildY ) * double( flRatio ) + flOffsetY + transform.flOffsetY ) * transform.flScaleY;
+	return out->flScaleX > 0.0 && out->flScaleY > 0.0;
+}
+
+static bool wlserver_focus_to_overlay( lilypad::WlSurface *pOverlay, double x, double y, double *ox, double *oy )
+{
+	SurfaceTransform_t xf;
+	if ( !wlserver_overlay_transform( pOverlay, 0.0, 0.0, &xf ) )
+		return false;
+	xf.FromRoot( x, y, ox, oy );
+	return true;
 }
 
 static lilypad::WlSurface *wlserver_pointer_ancestor( lilypad::WlSurface *pSurface, lilypad::WlSurface *ancestor, double *ox, double *oy )
@@ -3861,7 +3916,7 @@ static lilypad::WlSurface *wlserver_find_pointer_overlay( lilypad::WlSurface *pS
 
 static lilypad::WlSurface *wlserver_overlay_hit( double x, double y, double *sx, double *sy )
 {
-	if ( wlserver.pointer_overlays.empty() || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+	if ( wlserver.pointer_overlays.empty() )
 		return nullptr;
 
 	for ( lilypad::WlSurface *pOverlay : wlserver.pointer_overlays )
@@ -3869,7 +3924,8 @@ static lilypad::WlSurface *wlserver_overlay_hit( double x, double y, double *sx,
 		if ( !pOverlay->IsAlive() )
 			continue;
 		double flOverlayX, flOverlayY;
-		wlserver_focus_to_overlay( pOverlay, x, y, &flOverlayX, &flOverlayY );
+		if ( !wlserver_focus_to_overlay( pOverlay, x, y, &flOverlayX, &flOverlayY ) )
+			return nullptr;
 
 		if ( lilypad::WlSurface *hit = wlserver_child_at( pOverlay, flOverlayX, flOverlayY, sx, sy ) )
 			return hit;
@@ -3896,9 +3952,8 @@ static lilypad::WlSurface *wlserver_pointer_overlay_at( double x, double y, doub
 		double flChildX = 0.0;
 		double flChildY = 0.0;
 		lilypad::WlSurface *pOverlay = wlserver_find_pointer_overlay( pFocused, &flChildX, &flChildY );
-		if ( !pOverlay || focusedWindowScaleX == 0.0f || focusedWindowScaleY == 0.0f )
+		if ( !pOverlay || !wlserver_focus_to_overlay( pOverlay, x, y, sx, sy ) )
 			return nullptr;
-		wlserver_focus_to_overlay( pOverlay, x, y, sx, sy );
 		*sx -= flChildX;
 		*sy -= flChildY;
 		return pFocused;
@@ -4467,21 +4522,22 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 			apply_touchscreen_orientation(connector->GetCurrentOrientation(), &tx, &ty);
 		}
 
+		FocusedWindowTransform_t transform = wlserver_get_focused_window_transform();
 		tx *= g_nOutputWidth;
 		ty *= g_nOutputHeight;
-		tx += focusedWindowOffsetX;
-		ty += focusedWindowOffsetY;
-		tx *= focusedWindowScaleX;
-		ty *= focusedWindowScaleY;
+		tx += transform.flOffsetX;
+		ty += transform.flOffsetY;
+		tx *= transform.flScaleX;
+		ty *= transform.flScaleY;
 
 		CursorExtents_t extents = wlserver_get_cursor_extents();
-		tx = clamp( tx, extents.flMinX, extents.flMaxX - 0.1 );
-		ty = clamp( ty, extents.flMinY, extents.flMaxY - 0.1 );
+		const double lx = clamp( tx, extents.flMinX, std::max( extents.flMaxX - 0.1, extents.flMinX ) );
+		const double ly = clamp( ty, extents.flMinY, std::max( extents.flMaxY - 0.1, extents.flMinY ) );
 
 		double trackpad_dx, trackpad_dy;
 
-		trackpad_dx = tx - wlserver.mouse_surface_cursorx;
-		trackpad_dy = ty - wlserver.mouse_surface_cursory;
+		trackpad_dx = lx - wlserver.mouse_surface_cursorx;
+		trackpad_dy = ly - wlserver.mouse_surface_cursory;
 
 		gamescope::TouchClickMode eMode = GetBackend()->GetTouchClickMode();
 
@@ -4496,9 +4552,8 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 				{
 					double flChildX = 0.0, flChildY = 0.0;
 					lilypad::WlSurface *pOverlay = wlserver_find_pointer_overlay( pTouchSurface, &flChildX, &flChildY );
-					if ( pOverlay && focusedWindowScaleX != 0.0f && focusedWindowScaleY != 0.0f )
+					if ( pOverlay && wlserver_focus_to_overlay( pOverlay, tx, ty, &sx, &sy ) )
 					{
-						wlserver_focus_to_overlay( pOverlay, tx, ty, &sx, &sy );
 						sx -= flChildX;
 						sy -= flChildY;
 						bMapped = true;
@@ -4507,8 +4562,8 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 				else
 				{
 					auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
-					sx = clamp( tx, 0.0, nWidth - 0.1 );
-					sy = clamp( ty, 0.0, nHeight - 0.1 );
+					sx = clamp( tx, 0.0, std::max( nWidth - 0.1, 0.0 ) );
+					sy = clamp( ty, 0.0, std::max( nHeight - 0.1, 0.0 ) );
 					wlserver_drag_anchor_apply( sx, sy );
 					double ox, oy;
 					if ( wlserver_pointer_ancestor( pTouchSurface, wlserver.mouse_focus_surface, &ox, &oy ) )
@@ -4524,7 +4579,7 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 
 			// OpenVR laser hover sends touchmotion without an active touch.
 			if ( bAlwaysWarpCursor )
-				wlserver_mousewarp( tx, ty, time, false );
+				wlserver_mousewarp( lx, ly, time, false );
 		}
 		else if ( eMode == gamescope::TouchClickModes::Disabled )
 		{
@@ -4538,7 +4593,7 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 		{
 			g_bPendingTouchMovement = true;
 
-			wlserver_mousewarp( tx, ty, time, false );
+			wlserver_mousewarp( lx, ly, time, false );
 		}
 	}
 
@@ -4559,12 +4614,13 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 			apply_touchscreen_orientation(connector->GetCurrentOrientation(), &tx, &ty);
 		}
 
+		FocusedWindowTransform_t transform = wlserver_get_focused_window_transform();
 		tx *= g_nOutputWidth;
 		ty *= g_nOutputHeight;
-		tx += focusedWindowOffsetX;
-		ty += focusedWindowOffsetY;
-		tx *= focusedWindowScaleX;
-		ty *= focusedWindowScaleY;
+		tx += transform.flOffsetX;
+		ty += transform.flOffsetY;
+		tx *= transform.flScaleX;
+		ty *= transform.flScaleY;
 
 		gamescope::TouchClickMode eMode = GetBackend()->GetTouchClickMode();
 

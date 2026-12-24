@@ -312,6 +312,7 @@ struct FrameInfo_t
 	// Not the base layer's transform, whose texture may already be upscaled.
 	vec2_t focusedWindowScale = { 1.0f, 1.0f };
 	vec2_t focusedWindowOffset = { 0.0f, 0.0f };
+	float focusedWindowBufferScale = 1.0f;
 
 	struct Layer_t
 	{

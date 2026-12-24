@@ -316,6 +316,15 @@ void wlserver_clear_dropdowns();
 void wlserver_notify_dropdown( lilypad::WlSurface *surface, int nX, int nY );
 void wlserver_set_pointer_overlays( std::vector<lilypad::WlSurface *> overlays );
 std::pair<int, int> wlserver_get_layer_space();
+struct FocusedWindowTransform_t
+{
+	float flScaleX = 1.0f;
+	float flScaleY = 1.0f;
+	float flOffsetX = 0.0f;
+	float flOffsetY = 0.0f;
+};
+void wlserver_set_focused_window_transform( const FocusedWindowTransform_t &transform );
+FocusedWindowTransform_t wlserver_get_focused_window_transform();
 void wlserver_refresh_overlay_pointer_target();
 void wlserver_layer_overlay_fit( int nOutputWidth, int nOutputHeight, float &flRatio, float &flOffsetX, float &flOffsetY );
 
