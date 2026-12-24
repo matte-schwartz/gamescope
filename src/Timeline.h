@@ -74,6 +74,7 @@ namespace gamescope
 
         constexpr bool ShouldSignalOnDestruction() const { return Type == TimelinePointType::Release; }
 
+        bool IsSignalled() const;
         bool Wait( int64_t lTimeout = std::numeric_limits<int64_t>::max() );
 
         std::pair<int32_t, bool> CreateEventFd();

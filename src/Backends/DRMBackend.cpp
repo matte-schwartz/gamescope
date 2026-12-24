@@ -3765,6 +3765,12 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
 				return -EINVAL;
 			}
 
+			if ( pLayer->acquirePoint && !pLayer->acquirePoint->IsSignalled() )
+			{
+				drm_log.debugf( "drm_prepare_liftoff: layer %d acquire point not signalled", i );
+				return -EINVAL;
+			}
+
 			const int nFence = cv_drm_debug_disable_in_fence_fd ? -1 : g_nAlwaysSignalledSyncFile;
 
 

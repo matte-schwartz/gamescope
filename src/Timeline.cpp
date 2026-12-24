@@ -132,6 +132,24 @@ namespace gamescope
     }
 
     template <TimelinePointType Type>
+    bool CTimelinePoint<Type>::IsSignalled() const
+    {
+        if ( !m_pTimeline || !m_pTimeline->IsValid() )
+            return true;
+
+        uint32_t uHandle = m_pTimeline->GetSyncobjHandle();
+        uint64_t ulSignalledPoint = 0;
+        const int nRet = drmSyncobjQuery( m_pTimeline->GetDrmRenderFD(), &uHandle, &ulSignalledPoint, 1u );
+        if ( nRet != 0 )
+        {
+            s_TimelineLog.errorf_errno( "drmSyncobjQuery failed (%d)", nRet );
+            return false;
+        }
+
+        return ulSignalledPoint >= m_ulPoint;
+    }
+
+    template <TimelinePointType Type>
     bool CTimelinePoint<Type>::Wait( int64_t lTimeout )
     {
         uint32_t uHandle = m_pTimeline->GetSyncobjHandle();
